@@ -905,7 +905,7 @@ mod tests {
     #[test]
     fn startup_power_mode_restore_respects_capabilities_and_settings_toggle() {
         let mut s = AppState::new(false);
-        assert!(s.restore_power_mode_on_startup);
+        assert!(!s.restore_power_mode_on_startup);
         s.capabilities.power_mode_mask = 0b1101;
         s.power_mode = PowerMode::PowerSaving;
         assert_eq!(s.startup_restore_power_mode(), PowerMode::Entertainment);
@@ -929,12 +929,12 @@ mod tests {
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
         rt.frame(1.0 / 60.0);
-        assert!(!rt.state.restore_power_mode_on_startup);
+        assert!(rt.state.restore_power_mode_on_startup);
 
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
         rt.frame(1.0 / 60.0);
-        assert!(rt.state.restore_power_mode_on_startup);
+        assert!(!rt.state.restore_power_mode_on_startup);
     }
 
     #[test]

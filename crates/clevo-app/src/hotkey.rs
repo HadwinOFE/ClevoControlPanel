@@ -87,7 +87,7 @@ const fn default_fan_animation() -> bool {
 }
 
 const fn default_restore_power_mode_on_startup() -> bool {
-    true
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
