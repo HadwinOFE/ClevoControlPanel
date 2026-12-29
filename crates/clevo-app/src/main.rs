@@ -25,6 +25,22 @@ fn init_state() -> AppState {
     AppState::new(live)
 }
 
+fn apply_startup_power_mode_restore(
+    hw: &dyn clevo_core::HwService,
+    mode: PowerMode,
+    retry_delay: Duration,
+) -> Result<(), String> {
+    match hw.set_power_mode(mode) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if !retry_delay.is_zero() {
+                std::thread::sleep(retry_delay);
+            }
+            hw.set_power_mode(mode).map_err(|e| e.message)
+        }
+    }
+}
+
 fn on_close_request(s: &mut AppState, tx: &mut Tx) -> CloseResponse {
     if !s.minimize_to_tray {
         tx.quit();
@@ -168,12 +184,25 @@ fn main() {
                     Arc::clone(&s.hw),
                     Arc::clone(&s.bg),
                     Arc::clone(&s.hotkey_ctrl),
+                    s.is_live_hardware && s.restore_power_mode_on_startup,
+                    s.startup_restore_power_mode(),
                 ));
             });
-            let Ok((hw, bg, hotkey_ctrl)) = rx_init.recv() else {
+            let Ok((hw, bg, hotkey_ctrl, should_restore, startup_mode)) = rx_init.recv() else {
                 return;
             };
             hotkey::spawn_global_hotkey_listener(hotkey_ctrl, bg_handle.clone());
+
+            if should_restore
+                && let Err(err) = apply_startup_power_mode_restore(
+                    hw.as_ref(),
+                    startup_mode,
+                    Duration::from_millis(1500),
+                )
+                && let Ok(mut g) = bg.lock()
+            {
+                g.pending_hw_error = Some(format!("启动恢复性能模式失败：{err}"));
+            }
 
             spawn_keyboard_idle_hook();
             let cpu_sampler = CpuLoadSampler::new();
@@ -871,5 +900,167 @@ mod tests {
         rt.pointer_up(cx, cy);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("fan-anti-dust").is_none());
+    }
+
+    #[test]
+    fn startup_power_mode_restore_respects_capabilities_and_settings_toggle() {
+        let mut s = AppState::new(false);
+        assert!(s.restore_power_mode_on_startup);
+        s.capabilities.power_mode_mask = 0b1101;
+        s.power_mode = PowerMode::PowerSaving;
+        assert_eq!(s.startup_restore_power_mode(), PowerMode::Entertainment);
+        s.power_mode = PowerMode::Quiet;
+        assert_eq!(s.startup_restore_power_mode(), PowerMode::Quiet);
+        s.power_mode = PowerMode::Performance;
+        assert_eq!(s.startup_restore_power_mode(), PowerMode::Performance);
+
+        let env = Env::new(false, 1.0);
+        let mut rt = Runtime::new(s, root_view, (920.0, 640.0), env);
+        rt.frame(0.0);
+
+        let (sx, sy) = rt.find("nav-settings").expect("settings nav");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+
+        let (tx, ty) = rt
+            .find("restore-power-mode-switch")
+            .expect("restore-power-mode-switch");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.restore_power_mode_on_startup);
+
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.restore_power_mode_on_startup);
+    }
+
+    #[test]
+    fn startup_power_mode_restore_retries_once_on_transient_error() {
+        use clevo_core::{
+            BatteryChargeLimit, FanMode, GpuMuxMode, GpuMuxState, HardwareCapabilities, HwError,
+            HwService, KeyboardHwSettings, KeyboardLightingState, KeyboardZone, MockHwService,
+            RgbColor, RgbEffectMode, TelemetryData,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FlakyStartupHw {
+            inner: MockHwService,
+            attempts: AtomicUsize,
+        }
+
+        impl HwService for FlakyStartupHw {
+            fn is_live_hardware(&self) -> bool {
+                self.inner.is_live_hardware()
+            }
+            fn capabilities(&self) -> HardwareCapabilities {
+                self.inner.capabilities()
+            }
+            fn read_telemetry(&self) -> Result<TelemetryData, HwError> {
+                self.inner.read_telemetry()
+            }
+            fn get_power_mode(&self) -> PowerMode {
+                self.inner.get_power_mode()
+            }
+            fn set_power_mode(&self, mode: PowerMode) -> Result<(), HwError> {
+                let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Err(HwError::new("transient EC busy"));
+                }
+                self.inner.set_power_mode(mode)
+            }
+            fn get_fan_mode(&self) -> FanMode {
+                self.inner.get_fan_mode()
+            }
+            fn set_fan_mode(&self, mode: FanMode) -> Result<(), HwError> {
+                self.inner.set_fan_mode(mode)
+            }
+            fn get_fan_offset(&self) -> u8 {
+                self.inner.get_fan_offset()
+            }
+            fn set_fan_offset(&self, offset_percent: u8) -> Result<(), HwError> {
+                self.inner.set_fan_offset(offset_percent)
+            }
+            fn get_turbo_fan(&self) -> bool {
+                self.inner.get_turbo_fan()
+            }
+            fn set_turbo_fan(&self, enabled: bool) -> Result<(), HwError> {
+                self.inner.set_turbo_fan(enabled)
+            }
+            fn get_keyboard_state(&self) -> KeyboardLightingState {
+                self.inner.get_keyboard_state()
+            }
+            fn set_keyboard_color(&self, color: RgbColor, zone: KeyboardZone) {
+                self.inner.set_keyboard_color(color, zone)
+            }
+            fn set_keyboard_live_colors(&self, left: RgbColor, mid: RgbColor, right: RgbColor) {
+                self.inner.set_keyboard_live_colors(left, mid, right)
+            }
+            fn set_keyboard_effect(&self, mode: RgbEffectMode, speed: u8) {
+                self.inner.set_keyboard_effect(mode, speed)
+            }
+            fn set_keyboard_brightness(&self, level: u8) {
+                self.inner.set_keyboard_brightness(level)
+            }
+            fn set_keyboard_power(&self, on: bool) {
+                self.inner.set_keyboard_power(on)
+            }
+            fn set_keyboard_sleep_timeout(&self, seconds: i32) {
+                self.inner.set_keyboard_sleep_timeout(seconds)
+            }
+            fn set_keyboard_sleep_active(&self, sleeping: bool) {
+                self.inner.set_keyboard_sleep_active(sleeping)
+            }
+            fn get_battery_charge_limit(&self) -> BatteryChargeLimit {
+                self.inner.get_battery_charge_limit()
+            }
+            fn set_battery_charge_limit(
+                &self,
+                enabled: bool,
+                start_pct: u8,
+                stop_pct: u8,
+            ) -> Result<(), HwError> {
+                self.inner
+                    .set_battery_charge_limit(enabled, start_pct, stop_pct)
+            }
+            fn get_keyboard_hw_settings(&self) -> KeyboardHwSettings {
+                self.inner.get_keyboard_hw_settings()
+            }
+            fn set_keyboard_hw_settings(
+                &self,
+                fn_lock: bool,
+                win_disabled: bool,
+                win_fn_swapped: bool,
+            ) -> Result<(), HwError> {
+                self.inner
+                    .set_keyboard_hw_settings(fn_lock, win_disabled, win_fn_swapped)
+            }
+            fn get_gpu_mux_state(&self) -> GpuMuxState {
+                self.inner.get_gpu_mux_state()
+            }
+            fn set_gpu_mux_mode(&self, mode: GpuMuxMode) -> Result<(), HwError> {
+                self.inner.set_gpu_mux_mode(mode)
+            }
+            fn is_touchpad_enabled(&self) -> bool {
+                self.inner.is_touchpad_enabled()
+            }
+            fn set_touchpad_enabled(&self, enabled: bool) -> Result<(), HwError> {
+                self.inner.set_touchpad_enabled(enabled)
+            }
+            fn trigger_anti_dust(&self) -> Result<(), HwError> {
+                self.inner.trigger_anti_dust()
+            }
+        }
+
+        let hw = FlakyStartupHw {
+            inner: MockHwService::new(),
+            attempts: AtomicUsize::new(0),
+        };
+        let res = apply_startup_power_mode_restore(&hw, PowerMode::Performance, Duration::ZERO);
+        assert!(res.is_ok(), "expected retry to succeed: {res:?}");
+        assert_eq!(hw.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(hw.get_power_mode(), PowerMode::Performance);
     }
 }

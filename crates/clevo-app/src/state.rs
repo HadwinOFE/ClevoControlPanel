@@ -224,6 +224,7 @@ pub struct AppState {
     pub thermal_profile: EmergencyThermalProfile,
     pub minimize_to_tray: bool,
     pub fan_animation: bool,
+    pub restore_power_mode_on_startup: bool,
     pub auto_start: bool,
     pub oem_installed: bool,
     pub oem_running: bool,
@@ -402,6 +403,7 @@ impl AppState {
             thermal_profile,
             minimize_to_tray: cfg.minimize_to_tray,
             fan_animation: cfg.fan_animation,
+            restore_power_mode_on_startup: cfg.restore_power_mode_on_startup,
             auto_start: if live_probe {
                 autostart::is_auto_start_enabled()
             } else {
@@ -905,6 +907,7 @@ impl AppState {
             minimize_to_tray: self.minimize_to_tray,
             glass_transparency: self.glass_transparency,
             fan_animation: self.fan_animation,
+            restore_power_mode_on_startup: self.restore_power_mode_on_startup,
             custom_fan_curve: self.custom_curve_active.then_some(self.custom_fan_curve),
         });
     }
@@ -945,6 +948,35 @@ impl AppState {
                 "风扇图标已设为动态（柔和防眩晕转速）"
             } else {
                 "风扇图标已设为静态显示"
+            });
+        }
+    }
+
+    pub fn startup_restore_power_mode(&self) -> PowerMode {
+        if self.capabilities.supports_power_mode(self.power_mode) {
+            self.power_mode
+        } else if self
+            .capabilities
+            .supports_power_mode(PowerMode::Entertainment)
+        {
+            PowerMode::Entertainment
+        } else {
+            *self
+                .capabilities
+                .supported_power_modes()
+                .first()
+                .unwrap_or(&PowerMode::Entertainment)
+        }
+    }
+
+    pub fn set_restore_power_mode_on_startup(&mut self, enabled: bool) {
+        if self.restore_power_mode_on_startup != enabled {
+            self.restore_power_mode_on_startup = enabled;
+            self.persist_config();
+            self.set_status_toast(if enabled {
+                "已开启启动恢复性能模式（开机自动解除 EC 限频）"
+            } else {
+                "已关闭启动恢复性能模式"
             });
         }
     }

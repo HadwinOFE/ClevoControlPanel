@@ -2755,7 +2755,7 @@ fn settings_view(s: &AppState, t: AppTheme) -> El {
         .min_w(0.0)
         .h_full()
         .padding(18.0)
-        .gap(14.0)
+        .gap(11.0)
         .child(text("系统行为与服务").font(FONT_MODE_TITLE).color(t.text))
         .child(
             row()
@@ -2858,6 +2858,45 @@ fn settings_view(s: &AppState, t: AppTheme) -> El {
                     s,
                     t,
                     |st, on| st.set_auto_start(on),
+                )),
+        )
+        .child(el().w_full().h(1.0).fill(t.border))
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(icon_badge(
+                    icon_sparkle(
+                        if s.restore_power_mode_on_startup {
+                            t.accent
+                        } else {
+                            t.text_muted
+                        },
+                        16.0,
+                    ),
+                    s.restore_power_mode_on_startup,
+                    t,
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(text("启动恢复性能模式").font(FONT_CARD_TITLE).color(t.text))
+                        .child(
+                            text("开机自动下发上次档位，秒解 EC 限频")
+                                .font(FONT_CAPTION)
+                                .color(t.text_muted),
+                        ),
+                )
+                .child(switch_control(
+                    "restore-power-mode-switch",
+                    "启动恢复性能模式",
+                    s.restore_power_mode_on_startup,
+                    s,
+                    t,
+                    |st, on| st.set_restore_power_mode_on_startup(on),
                 )),
         )
         .child(el().w_full().h(1.0).fill(t.border))
