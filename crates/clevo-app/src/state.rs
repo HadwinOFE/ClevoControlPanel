@@ -2,10 +2,11 @@ use crate::hotkey::{AppConfig, HotkeyBinding, HotkeyController, load_config, sav
 use crate::tray::build_tray_menu;
 use clevo_core::{autostart, oem_service};
 use clevo_core::{
-    BatteryChargeLimit, FanMode, GpuMuxMode, GpuMuxState, HardwareCapabilities,
-    HardwareDiagnostics, HwService, KeyboardHwSettings, KeyboardLightingState, KeyboardZone,
-    MockHwService, PowerMode, RgbColor, RgbEffectMode, TelemetryData, create_hw_service_with_diag,
-    query_system_metrics, query_system_power_state,
+    BatteryChargeLimit, EmergencyThermalProfile, FanMode, GpuMuxMode, GpuMuxState,
+    HardwareCapabilities, HardwareDiagnostics, HwService, KeyboardHwSettings,
+    KeyboardLightingState, KeyboardZone, MockHwService, PowerMode, RgbColor, RgbEffectMode,
+    TelemetryData, create_hw_service_with_diag, query_system_metrics, query_system_power_state,
+    recommended_thermal_profile,
 };
 use rune::Tray;
 use std::sync::{Arc, Mutex};
@@ -134,6 +135,7 @@ pub fn curve_to_ec_offset(curve: &[(u8, u8); 6], temp_c: u8) -> u8 {
 pub struct BgShared {
     pub emergency_cooling_enabled: bool,
     pub emergency_active: bool,
+    pub thermal_profile: EmergencyThermalProfile,
     pub kb_powered: bool,
     pub kb_sleep_timeout_seconds: i32,
     pub kb_mode: RgbEffectMode,
@@ -141,6 +143,7 @@ pub struct BgShared {
     pub kb_color: RgbColor,
     pub custom_fan_curve: [(u8, u8); 6],
     pub custom_curve_active: bool,
+    pub pending_hw_error: Option<String>,
 }
 
 pub struct TelemetrySnapshot {
@@ -153,8 +156,10 @@ pub struct TelemetrySnapshot {
     pub battery_percent: Option<u8>,
     pub power_mode: PowerMode,
     pub fan_mode: FanMode,
+    pub fan_offset: u8,
     pub turbo_fan: bool,
     pub emergency_active: bool,
+    pub pending_hw_error: Option<String>,
 }
 
 pub struct AppState {
@@ -216,6 +221,7 @@ pub struct AppState {
 
     pub emergency_cooling_enabled: bool,
     pub emergency_active: bool,
+    pub thermal_profile: EmergencyThermalProfile,
     pub minimize_to_tray: bool,
     pub fan_animation: bool,
     pub auto_start: bool,
@@ -271,9 +277,11 @@ impl AppState {
             Some(curve) => (curve, true),
             None => (factory_curve_with_offset(fan_offset), false),
         };
+        let thermal_profile = recommended_thermal_profile(&diagnostics.cpu_brand);
         let bg = Arc::new(Mutex::new(BgShared {
             emergency_cooling_enabled: true,
             emergency_active: false,
+            thermal_profile,
             kb_powered: kb.is_powered,
             kb_sleep_timeout_seconds: kb.sleep_timeout_seconds,
             kb_mode: kb.mode,
@@ -281,6 +289,7 @@ impl AppState {
             kb_color: kb.left_color,
             custom_fan_curve,
             custom_curve_active,
+            pending_hw_error: None,
         }));
         let hotkey_ctrl = Arc::new(HotkeyController::new(cfg.hotkey.clone()));
 
@@ -390,6 +399,7 @@ impl AppState {
             battery_percent: pwr.battery_percent,
             emergency_cooling_enabled: true,
             emergency_active: false,
+            thermal_profile,
             minimize_to_tray: cfg.minimize_to_tray,
             fan_animation: cfg.fan_animation,
             auto_start: if live_probe {
@@ -432,7 +442,11 @@ impl AppState {
         }
         let sig = (self.power_mode, self.turbo_fan);
         if self.last_tray_menu != Some(sig) {
-            tray.set_menu(build_tray_menu(self.power_mode, self.turbo_fan));
+            tray.set_menu(build_tray_menu(
+                self.power_mode,
+                self.turbo_fan,
+                self.capabilities,
+            ));
             self.last_tray_menu = Some(sig);
         }
     }
@@ -479,12 +493,20 @@ impl AppState {
         self.ram_total_gb = snap.ram_total_gb;
         self.on_battery = snap.on_battery;
         self.battery_percent = snap.battery_percent;
+        if let Some(err) = snap.pending_hw_error {
+            self.set_status_toast(err);
+        }
         let in_mode_grace = self
             .last_mode_change_at
             .is_some_and(|t| t.elapsed() < Duration::from_millis(2500));
         if !in_mode_grace {
             self.power_mode = snap.power_mode;
             self.fan_mode = snap.fan_mode;
+            if !self.custom_curve_active
+                && self.active_slider_key != Some("fan-offset-slider")
+            {
+                self.fan_offset = snap.fan_offset;
+            }
         }
         self.turbo_fan = snap.turbo_fan;
         self.emergency_active = snap.emergency_active;
@@ -556,8 +578,13 @@ impl AppState {
             self.power_mode = mode;
             self.status_message = None;
             let hw = Arc::clone(&self.hw);
+            let bg = Arc::clone(&self.bg);
             std::thread::spawn(move || {
-                let _ = hw.set_power_mode(mode);
+                if let Err(e) = hw.set_power_mode(mode)
+                    && let Ok(mut g) = bg.lock()
+                {
+                    g.pending_hw_error = Some(e.message);
+                }
             });
             return;
         }
@@ -593,8 +620,13 @@ impl AppState {
             self.fan_mode = mode;
             self.status_message = None;
             let hw = Arc::clone(&self.hw);
+            let bg = Arc::clone(&self.bg);
             std::thread::spawn(move || {
-                let _ = hw.set_fan_mode(mode);
+                if let Err(e) = hw.set_fan_mode(mode)
+                    && let Ok(mut g) = bg.lock()
+                {
+                    g.pending_hw_error = Some(e.message);
+                }
             });
             return;
         }
@@ -662,9 +694,9 @@ impl AppState {
                 self.custom_fan_curve[j].1 = clamped_d;
             }
         }
-        for j in 0..idx {
-            if self.custom_fan_curve[j].1 > clamped_d {
-                self.custom_fan_curve[j].1 = clamped_d;
+        for pt in self.custom_fan_curve.iter_mut().take(idx) {
+            if pt.1 > clamped_d {
+                pt.1 = clamped_d;
             }
         }
         self.custom_curve_active = true;
@@ -1067,14 +1099,43 @@ impl AppState {
     }
 
     pub fn adjust_battery_start_pct(&mut self, delta: i8) {
-        if !self.battery_limit.enabled {
+        if !self.battery_limit.enabled || delta == 0 {
             return;
         }
-        let next = (self.battery_limit.start_pct as i16 + delta as i16).clamp(40, 95) as u8;
         let stop = self.battery_limit.stop_pct;
-        if next >= stop {
-            return;
-        }
+        let mut valid_starts: Vec<u8> = self
+            .battery_limit
+            .start_options
+            .iter()
+            .copied()
+            .filter(|&v| v < stop)
+            .collect();
+        valid_starts.sort_unstable();
+        valid_starts.dedup();
+        let next = if !valid_starts.is_empty() {
+            let cur_idx = valid_starts
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &v)| v.abs_diff(self.battery_limit.start_pct))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let target_idx = if delta > 0 {
+                (cur_idx + 1).min(valid_starts.len() - 1)
+            } else {
+                cur_idx.saturating_sub(1)
+            };
+            let picked = valid_starts[target_idx];
+            if picked == self.battery_limit.start_pct {
+                return;
+            }
+            picked
+        } else {
+            let fallback = (self.battery_limit.start_pct as i16 + delta as i16).clamp(40, 95) as u8;
+            if fallback >= stop {
+                return;
+            }
+            fallback
+        };
         self.set_battery_limit_preset(true, next, stop);
     }
 

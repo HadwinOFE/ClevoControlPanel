@@ -359,7 +359,7 @@ mod win_ipc {
         INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_NONE, OPEN_EXISTING,
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Threading::{
@@ -521,7 +521,7 @@ mod win_ipc {
                 CreateFileW(
                     dev_path.as_ptr(),
                     GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_NONE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
                     std::ptr::null(),
                     OPEN_EXISTING,
                     0,

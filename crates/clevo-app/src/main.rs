@@ -193,6 +193,7 @@ fn main() {
                 let (
                     emergency_on,
                     mut emergency_active,
+                    thermal_profile,
                     kb_on,
                     kb_sleep_timeout,
                     kb_mode,
@@ -205,6 +206,7 @@ fn main() {
                     (
                         g.emergency_cooling_enabled,
                         g.emergency_active,
+                        g.thermal_profile,
                         g.kb_powered,
                         g.kb_sleep_timeout_seconds,
                         g.kb_mode,
@@ -281,10 +283,12 @@ fn main() {
                     };
 
                     if emergency_on {
-                        let hot = telemetry.cpu_temp_c >= 94
-                            || (telemetry.is_gpu_active && telemetry.gpu_temp_c >= 86);
-                        let cooled = telemetry.cpu_temp_c <= 82
-                            && (!telemetry.is_gpu_active || telemetry.gpu_temp_c <= 76);
+                        let hot = telemetry.cpu_temp_c >= thermal_profile.cpu_hot_c
+                            || (telemetry.is_gpu_active
+                                && telemetry.gpu_temp_c >= thermal_profile.gpu_hot_c);
+                        let cooled = telemetry.cpu_temp_c <= thermal_profile.cpu_cool_c
+                            && (!telemetry.is_gpu_active
+                                || telemetry.gpu_temp_c <= thermal_profile.gpu_cool_c);
 
                         if hot {
                             hot_streak = hot_streak.saturating_add(1);
@@ -335,6 +339,7 @@ fn main() {
                         last_curve_offset = None;
                     }
 
+                    let pending_hw_error = bg.lock().ok().and_then(|mut g| g.pending_hw_error.take());
                     let snap = TelemetrySnapshot {
                         telemetry,
                         cpu_load,
@@ -345,8 +350,10 @@ fn main() {
                         battery_percent: pwr.battery_percent,
                         power_mode,
                         fan_mode: hw.get_fan_mode(),
+                        fan_offset: hw.get_fan_offset(),
                         turbo_fan: turbo_now,
                         emergency_active,
+                        pending_hw_error,
                     };
                     bg_handle.update(move |s, _| s.apply_telemetry_snapshot(snap));
                 }
@@ -809,5 +816,60 @@ mod tests {
         rt.pointer_up(sx, sy);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.temp_pan_offset, 0);
+    }
+
+    #[test]
+    fn battery_start_steps_non_uniform_ec_options() {
+        let mut s = AppState::new(false);
+        s.battery_limit.supported = true;
+        s.battery_limit.enabled = true;
+        s.battery_limit.start_options = vec![40, 50, 60, 70, 80, 95];
+        s.battery_limit.stop_options = vec![60, 70, 80, 90, 100];
+        s.battery_limit.start_pct = 70;
+        s.battery_limit.stop_pct = 100;
+
+        s.adjust_battery_start_pct(10);
+        assert_eq!(s.battery_limit.start_pct, 80);
+        s.adjust_battery_start_pct(10);
+        assert_eq!(s.battery_limit.start_pct, 95);
+        s.adjust_battery_start_pct(10);
+        assert_eq!(s.battery_limit.start_pct, 95);
+        s.adjust_battery_start_pct(-10);
+        assert_eq!(s.battery_limit.start_pct, 80);
+
+        s.battery_limit.stop_pct = 80;
+        s.battery_limit.start_pct = 60;
+        s.adjust_battery_start_pct(10);
+        assert_eq!(s.battery_limit.start_pct, 70);
+        s.adjust_battery_start_pct(10);
+        assert_eq!(s.battery_limit.start_pct, 70);
+    }
+
+    #[test]
+    fn three_mode_bar_and_hidden_anti_dust_respect_capabilities() {
+        let mut s = AppState::new(false);
+        s.capabilities.power_mode_mask = 0b1101;
+        s.capabilities.supports_anti_dust = false;
+
+        let env = Env::new(false, 1.0);
+        let mut rt = Runtime::new(s, root_view, (920.0, 640.0), env);
+        rt.frame(0.0);
+
+        assert!(rt.find("power-quiet").is_some());
+        assert!(rt.find("power-entertainment").is_some());
+        assert!(rt.find("power-performance").is_some());
+        assert!(rt.find("power-saving").is_none());
+
+        let (qx, qy) = rt.find("power-quiet").expect("power-quiet button");
+        rt.pointer_down(qx, qy);
+        rt.pointer_up(qx, qy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.power_mode, PowerMode::Quiet);
+
+        let (cx, cy) = rt.find("nav-cooling").expect("cooling nav");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("fan-anti-dust").is_none());
     }
 }

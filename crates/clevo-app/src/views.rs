@@ -307,9 +307,7 @@ fn floating_nav_capsule(s: &AppState, t: AppTheme) -> El {
 
     let active_idx = Tab::ALL.iter().position(|&tb| tb == s.tab).unwrap_or(0);
     let dragging = s.nav_drag_x.is_some();
-    let base_slider_x = s
-        .nav_drag_x
-        .unwrap_or_else(|| PAD + active_idx as f32 * STEP);
+    let base_slider_x = s.nav_drag_x.unwrap_or(PAD + active_idx as f32 * STEP);
     let slider_x = if dragging {
         base_slider_x - 4.0
     } else {
@@ -467,7 +465,7 @@ fn segmented_mode_bar<M: Copy + PartialEq + 'static>(
     layer_key: &'static str,
     spacer_key: &'static str,
     lens_key: &'static str,
-    modes: [ModeSlot<M>; 4],
+    modes: Vec<ModeSlot<M>>,
     current: M,
     drag_frac: Option<f32>,
     t: AppTheme,
@@ -476,7 +474,11 @@ fn segmented_mode_bar<M: Copy + PartialEq + 'static>(
     set_mode: fn(&mut AppState, M),
     get_mode: fn(&AppState) -> M,
 ) -> El {
-    const BAR_W: f32 = 368.0;
+    let count = modes.len().max(1);
+    let slot_frac = 1.0 / count as f32;
+    let max_offset = (1.0 - slot_frac).max(0.0);
+    let max_idx = (count - 1) as f32;
+    let bar_w: f32 = if count <= 3 { 286.0 } else { 368.0 };
     const BAR_H: f32 = 44.0;
 
     let active_idx = modes
@@ -484,17 +486,31 @@ fn segmented_mode_bar<M: Copy + PartialEq + 'static>(
         .position(|slot| slot.mode == current)
         .unwrap_or(0);
     let dragging = drag_frac.is_some();
-    let offset_frac = drag_frac.unwrap_or_else(|| active_idx as f32 * 0.25);
-    let progress = (offset_frac / 0.75).clamp(0.0, 1.0);
-    let live_idx = ((offset_frac + 0.125) / 0.25).floor().clamp(0.0, 3.0) as usize;
+    let offset_frac = drag_frac
+        .unwrap_or(active_idx as f32 * slot_frac)
+        .clamp(0.0, max_offset);
+    let progress = if max_offset > 0.0 {
+        (offset_frac / max_offset).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let live_idx = ((offset_frac + slot_frac * 0.5) / slot_frac)
+        .floor()
+        .clamp(0.0, max_idx) as usize;
     let active_tint_id = modes[live_idx].tint_id;
 
-    let lens_w_frac = if dragging { 0.27 } else { 0.25 };
+    let lens_w_frac = if dragging {
+        (slot_frac + 0.02).min(1.0)
+    } else {
+        slot_frac
+    };
     let spacer_frac = if dragging {
-        (offset_frac - 0.01).clamp(0.0, 1.0 - lens_w_frac)
+        (offset_frac - 0.01).clamp(0.0, (1.0 - lens_w_frac).max(0.0))
     } else {
         offset_frac
     };
+
+    let mode_values: Vec<M> = modes.iter().map(|s| s.mode).collect();
 
     let mode_lens_layer = row()
         .key(layer_key)
@@ -559,6 +575,7 @@ fn segmented_mode_bar<M: Copy + PartialEq + 'static>(
             t.text_muted
         };
         let icon_el = (slot.icon_fn)(icon_color, 14.5);
+        let drag_modes = mode_values.clone();
 
         buttons_row = buttons_row.child(
             row()
@@ -566,7 +583,7 @@ fn segmented_mode_bar<M: Copy + PartialEq + 'static>(
                 .role("button")
                 .label(slot.label)
                 .focusable(true)
-                .w_frac(0.25)
+                .w_frac(slot_frac)
                 .h_full()
                 .gap(6.0)
                 .center()
@@ -584,11 +601,13 @@ fn segmented_mode_bar<M: Copy + PartialEq + 'static>(
                     Phase::Move => {
                         if d.dx.abs() > 4.0 {
                             let slot_w = d.w.max(1.0);
-                            let frac = (btn_idx as f32 * 0.25 + (d.dx / slot_w) * 0.25)
-                                .clamp(0.0, 0.75);
+                            let frac = (btn_idx as f32 * slot_frac + (d.dx / slot_w) * slot_frac)
+                                .clamp(0.0, max_offset);
                             set_drag(st, Some(frac));
-                            let idx = ((frac + 0.125) / 0.25).floor().clamp(0.0, 3.0) as usize;
-                            let target = modes[idx].mode;
+                            let idx = ((frac + slot_frac * 0.5) / slot_frac)
+                                .floor()
+                                .clamp(0.0, max_idx) as usize;
+                            let target = drag_modes[idx];
                             if get_mode(st) != target {
                                 set_mode(st, target);
                             }
@@ -598,8 +617,10 @@ fn segmented_mode_bar<M: Copy + PartialEq + 'static>(
                         if !d.cancelled()
                             && let Some(frac) = get_drag(st)
                         {
-                            let idx = ((frac + 0.125) / 0.25).floor().clamp(0.0, 3.0) as usize;
-                            let target = modes[idx].mode;
+                            let idx = ((frac + slot_frac * 0.5) / slot_frac)
+                                .floor()
+                                .clamp(0.0, max_idx) as usize;
+                            let target = drag_modes[idx];
                             if get_mode(st) != target {
                                 set_mode(st, target);
                             }
@@ -622,7 +643,7 @@ fn segmented_mode_bar<M: Copy + PartialEq + 'static>(
     }
 
     el().key(bar_key)
-        .size(BAR_W, BAR_H)
+        .size(bar_w, BAR_H)
         .radius(BAR_H * 0.5)
         .fill(t.surface_alt)
         .border(1.0, t.border)
@@ -635,7 +656,7 @@ fn segmented_mode_bar<M: Copy + PartialEq + 'static>(
 /// side-by-side hero cards (Thermal Dials + Live Trend on left; Live-Spinning Dual Turbines +
 /// Circular Load Rings + Graphical Power Cell on right), finishing cleanly above the bottom dock.
 fn performance_view(s: &AppState, t: AppTheme) -> El {
-    let modes = [
+    let all_modes = [
         ModeSlot {
             mode: PowerMode::Quiet,
             key: "power-quiet",
@@ -669,6 +690,13 @@ fn performance_view(s: &AppState, t: AppTheme) -> El {
             icon_fn: icon_bolt,
         },
     ];
+    let mut modes: Vec<ModeSlot<PowerMode>> = all_modes
+        .into_iter()
+        .filter(|slot| s.capabilities.supports_power_mode(slot.mode))
+        .collect();
+    if modes.is_empty() {
+        modes = all_modes.to_vec();
+    }
 
     let mode_bar = segmented_mode_bar(
         "power-mode-bar",
@@ -1008,7 +1036,7 @@ fn cooling_view(s: &AppState, t: AppTheme) -> El {
         "fan-lens-layer",
         "fan-lens-spacer",
         "fan-lens",
-        fan_modes,
+        fan_modes.to_vec(),
         s.fan_mode,
         s.fan_drag_frac,
         t,
@@ -1018,35 +1046,36 @@ fn cooling_view(s: &AppState, t: AppTheme) -> El {
         |st| st.fan_mode,
     );
 
-    let anti_dust_btn = row()
-        .key("fan-anti-dust")
-        .role("button")
-        .label("风扇除尘")
-        .focusable(true)
-        .h(36.0)
-        .px(14.0)
-        .gap(6.0)
-        .center_y()
-        .radius(18.0)
-        .gradient(t.glass_top, t.glass_bottom)
-        .border(1.0, t.border)
-        .hover(t.hover_tint)
-        .press_scale(0.95)
-        .motion(spring_press())
-        .on_press(|st: &mut AppState| st.trigger_anti_dust())
-        .child(icon_anti_dust(t.text_muted, 14.5))
-        .child(text("风扇除尘").font(FONT_CAPTION).color(t.text));
-
-    let header_bar = el()
+    let mut header_bar = el()
         .w_full()
         .h(44.0)
-        .child(row().w_full().h_full().center().child(mode_bar))
-        .child(
+        .child(row().w_full().h_full().center().child(mode_bar));
+    if s.capabilities.supports_anti_dust {
+        let anti_dust_btn = row()
+            .key("fan-anti-dust")
+            .role("button")
+            .label("风扇除尘")
+            .focusable(true)
+            .h(36.0)
+            .px(14.0)
+            .gap(6.0)
+            .center_y()
+            .radius(18.0)
+            .gradient(t.glass_top, t.glass_bottom)
+            .border(1.0, t.border)
+            .hover(t.hover_tint)
+            .press_scale(0.95)
+            .motion(spring_press())
+            .on_press(|st: &mut AppState| st.trigger_anti_dust())
+            .child(icon_anti_dust(t.text_muted, 14.5))
+            .child(text("风扇除尘").font(FONT_CAPTION).color(t.text));
+        header_bar = header_bar.child(
             row()
                 .pin(None, Some(0.0), Some(0.0), Some(0.0))
                 .center_y()
                 .child(anti_dust_btn),
         );
+    }
 
     let left_hero = glass_card(t)
         .grow(48.0)
@@ -1192,9 +1221,12 @@ fn cooling_view(s: &AppState, t: AppTheme) -> El {
                         .child(text("高温应急熔断").font(FONT_CARD_TITLE).color(t.text))
                         .child(
                             text(if s.emergency_active {
-                                "应急强冷触发中"
+                                "应急强冷触发中".to_string()
                             } else {
-                                "CPU ≥ 94°C 或 GPU ≥ 86°C 自动介入"
+                                format!(
+                                    "CPU ≥ {}°C 或 GPU ≥ {}°C 自动介入",
+                                    s.thermal_profile.cpu_hot_c, s.thermal_profile.gpu_hot_c
+                                )
                             })
                             .font(FONT_CAPTION)
                             .color(if s.emergency_active {
@@ -2400,7 +2432,7 @@ fn settings_view(s: &AppState, t: AppTheme) -> El {
         let th_dragging = s.theme_drag_x.is_some();
         let base_x = s
             .theme_drag_x
-            .unwrap_or_else(|| TH_PAD + if s.dark { TH_STEP } else { 0.0 });
+            .unwrap_or(TH_PAD + if s.dark { TH_STEP } else { 0.0 });
         let sl_x = if th_dragging { base_x - 4.0 } else { base_x };
         let sl_y = if th_dragging { -1.0 } else { 3.0 };
         let sl_w = if th_dragging { TH_W + 8.0 } else { TH_W };

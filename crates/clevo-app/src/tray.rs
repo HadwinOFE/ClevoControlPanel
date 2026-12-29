@@ -1,5 +1,5 @@
 use crate::state::AppState;
-use clevo_core::PowerMode;
+use clevo_core::{HardwareCapabilities, PowerMode};
 use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use std::sync::Arc;
 
@@ -59,38 +59,39 @@ pub fn build_app_icon_png() -> Vec<u8> {
     out
 }
 
-pub fn build_tray_menu(power_mode: PowerMode, turbo_fan: bool) -> Vec<TrayItem> {
-    vec![
-        TrayItem::action("show", "打开控制面板"),
-        TrayItem::Separator,
-        TrayItem::check("mode_quiet", "安静模式", power_mode == PowerMode::Quiet),
-        TrayItem::check(
-            "mode_saving",
-            "省电模式",
-            power_mode == PowerMode::PowerSaving,
-        ),
-        TrayItem::check(
-            "mode_entertainment",
-            "娱乐模式",
-            power_mode == PowerMode::Entertainment,
-        ),
-        TrayItem::check(
-            "mode_performance",
-            "性能模式",
-            power_mode == PowerMode::Performance,
-        ),
+pub fn build_tray_menu(
+    power_mode: PowerMode,
+    turbo_fan: bool,
+    caps: HardwareCapabilities,
+) -> Vec<TrayItem> {
+    let mut items = vec![TrayItem::action("show", "打开控制面板"), TrayItem::Separator];
+    for mode in caps.supported_power_modes() {
+        let (id, label) = match mode {
+            PowerMode::Quiet => ("mode_quiet", "安静模式"),
+            PowerMode::PowerSaving => ("mode_saving", "省电模式"),
+            PowerMode::Entertainment => ("mode_entertainment", "娱乐模式"),
+            PowerMode::Performance => ("mode_performance", "性能模式"),
+        };
+        items.push(TrayItem::check(id, label, power_mode == mode));
+    }
+    items.extend([
         TrayItem::Separator,
         TrayItem::check("turbo", "Turbo 强冷", turbo_fan),
         TrayItem::Separator,
         TrayItem::action("quit", "退出程序"),
-    ]
+    ]);
+    items
 }
 
 pub fn create_tray(handle: AppHandle<AppState>) -> Option<Arc<Tray>> {
     let icon = build_tray_icon();
     let spec = TraySpec::new("com.clevo.controlpanel", "Clevo Control Panel", icon)
         .tooltip("Clevo Control Panel · 后台运行中")
-        .menu(build_tray_menu(PowerMode::Entertainment, false));
+        .menu(build_tray_menu(
+            PowerMode::Entertainment,
+            false,
+            HardwareCapabilities::default(),
+        ));
 
     let h = handle.clone();
     Tray::new(spec, move |ev| match ev {

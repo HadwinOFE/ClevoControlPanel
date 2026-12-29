@@ -20,7 +20,7 @@ impl PowerMode {
 
     pub fn from_byte(v: u8) -> Option<Self> {
         match v {
-            0 => Some(Self::Quiet),
+            0 | 4 => Some(Self::Quiet),
             1 => Some(Self::PowerSaving),
             2 => Some(Self::Performance),
             3 => Some(Self::Entertainment),
@@ -90,7 +90,7 @@ impl FanMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TelemetryData {
     pub cpu_temp_c: u8,
     pub gpu_temp_c: u8,
@@ -110,29 +110,6 @@ pub struct TelemetryData {
     pub sys_temp_c: u8,
 }
 
-impl Default for TelemetryData {
-    fn default() -> Self {
-        Self {
-            cpu_temp_c: 0,
-            gpu_temp_c: 0,
-            is_gpu_active: false,
-            fan1_rpm: 0,
-            fan2_rpm: 0,
-            fan1_duty_percent: 0,
-            fan2_duty_percent: 0,
-            fan1_duty_raw: 0,
-            fan2_duty_raw: 0,
-            fan1_raw_tach: 0,
-            fan2_raw_tach: 0,
-            raw_gpu_temp_c: 0,
-            fan3_rpm: 0,
-            fan3_duty_percent: 0,
-            gpu2_temp_c: 0,
-            sys_temp_c: 0,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwareCapabilities {
     pub keyboard_type: u8,
@@ -142,6 +119,38 @@ pub struct HardwareCapabilities {
     pub is_fanless: bool,
     pub supports_fan_control: bool,
     pub supports_fan_offset: bool,
+    pub power_mode_mask: u8,
+    pub uses_quiet_plus: bool,
+    pub supports_anti_dust: bool,
+}
+
+impl HardwareCapabilities {
+    pub fn supports_power_mode(&self, mode: PowerMode) -> bool {
+        let mask = if self.power_mode_mask == 0 {
+            0b1111
+        } else {
+            self.power_mode_mask
+        };
+        (mask & (1u8 << (mode as u8))) != 0
+    }
+
+    pub fn supported_power_modes(&self) -> Vec<PowerMode> {
+        let order = [
+            PowerMode::Quiet,
+            PowerMode::PowerSaving,
+            PowerMode::Entertainment,
+            PowerMode::Performance,
+        ];
+        let filtered: Vec<PowerMode> = order
+            .into_iter()
+            .filter(|&m| self.supports_power_mode(m))
+            .collect();
+        if filtered.is_empty() {
+            order.to_vec()
+        } else {
+            filtered
+        }
+    }
 }
 
 impl Default for HardwareCapabilities {
@@ -154,6 +163,9 @@ impl Default for HardwareCapabilities {
             is_fanless: false,
             supports_fan_control: true,
             supports_fan_offset: true,
+            power_mode_mask: 0b1111,
+            uses_quiet_plus: false,
+            supports_anti_dust: true,
         }
     }
 }
