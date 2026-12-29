@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v2.1.2)'
+        required: true
+        default: 'v2.1.2'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release -p clevo-app
+
+      - name: Package release assets
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { $env:INPUT_TAG } else { '${{ github.ref_name }}' }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          New-Item -ItemType Directory -Force -Path dist/pkg, dist/assets | Out-Null
+          Copy-Item target/release/clevo-app.exe dist/pkg/clevo-app.exe -Force
+          Copy-Item README.md dist/pkg/README.md -Force
+          Copy-Item LICENSE dist/pkg/LICENSE -Force
+          Copy-Item target/release/clevo-app.exe dist/assets/clevo-app.exe -Force
+
+          $zipPath = "dist/assets/ClevoControlPanel-$tag-win-x64.zip"
+          Compress-Archive -Path dist/pkg/* -DestinationPath $zipPath -Force
+
+          $exeHash = (Get-FileHash -Path dist/assets/clevo-app.exe -Algorithm SHA256).Hash.ToLower()
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$exeHash  clevo-app.exe"
+            "$zipHash  ClevoControlPanel-$tag-win-x64.zip"
+          ) | Set-Content -Path dist/assets/SHA256SUMS.txt -Encoding ascii
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$env:RELEASE_TAG" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:RELEASE_TAG" dist/assets/* --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets: $LASTEXITCODE" }
+          } else {
+            gh release create "$env:RELEASE_TAG" dist/assets/* --title "$env:RELEASE_TAG" --generate-notes --target "${{ github.sha }}"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create release: $LASTEXITCODE" }
+          }
