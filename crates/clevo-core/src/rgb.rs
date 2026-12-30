@@ -34,10 +34,10 @@ impl KeyboardRgbService {
             right: RgbColor::BLUE,
         };
 
-        if let Some(d) = native.try_read_settings(app_settings::KB_EFFECT, 1) {
-            if let Some(m) = RgbEffectMode::from_byte(d[0]) {
-                inner.effect = m;
-            }
+        if let Some(d) = native.try_read_settings(app_settings::KB_EFFECT, 1)
+            && let Some(m) = RgbEffectMode::from_byte(d[0])
+        {
+            inner.effect = m;
         }
         if let Some(d) = native.try_read_settings(app_settings::KB_SPEED, 1) {
             inner.speed = d[0].clamp(1, 10);
@@ -51,14 +51,45 @@ impl KeyboardRgbService {
         if let Some(d) = native.try_read_settings(app_settings::KB_POWER_STATUS, 1) {
             inner.is_powered = d[0] != 0;
         }
+        if let Some(d) = native.try_read_settings(app_settings::KB_SLEEP_TIMER_TRIGGER, 1) {
+            if d[0] == 0 {
+                inner.sleep_timeout_seconds = 0;
+            } else {
+                let h = native
+                    .try_read_settings(app_settings::KB_SLEEP_TIMER_HOUR, 1)
+                    .map(|v| i32::from(v[0]))
+                    .unwrap_or(0);
+                let m = native
+                    .try_read_settings(app_settings::KB_SLEEP_TIMER_MINUTE, 1)
+                    .map(|v| i32::from(v[0]))
+                    .unwrap_or(0);
+                let sec = native
+                    .try_read_settings(app_settings::KB_SLEEP_TIMER_SECOND, 1)
+                    .map(|v| i32::from(v[0]))
+                    .unwrap_or(0);
+                let total = h * 3600 + m * 60 + sec;
+                if total > 0 {
+                    inner.sleep_timeout_seconds = total.max(rgb::MIN_SLEEP_TIMEOUT_SECONDS);
+                }
+            }
+        }
+        let all_color = native
+            .try_read_settings(app_settings::KB_ALL_COLOR, 3)
+            .map(|d| RgbColor::new(d[0], d[1], d[2]));
         if let Some(d) = native.try_read_settings(app_settings::KB_LEFT_COLOR, 3) {
             inner.left = RgbColor::new(d[0], d[1], d[2]);
+        } else if let Some(c) = all_color {
+            inner.left = c;
         }
         if let Some(d) = native.try_read_settings(app_settings::KB_MID_COLOR, 3) {
             inner.mid = RgbColor::new(d[0], d[1], d[2]);
+        } else if let Some(c) = all_color {
+            inner.mid = c;
         }
         if let Some(d) = native.try_read_settings(app_settings::KB_RIGHT_COLOR, 3) {
             inner.right = RgbColor::new(d[0], d[1], d[2]);
+        } else if let Some(c) = all_color {
+            inner.right = c;
         }
 
         Self {

@@ -13,7 +13,10 @@ pub mod telemetry;
 pub mod wmi_fallback;
 
 pub use auto_mode::{AutoModeController, AutoModeOptions};
-pub use diag::{HardwareDiagnostics, TransportKind, collect_system_board_info};
+pub use diag::{
+    EmergencyThermalProfile, HardwareDiagnostics, TransportKind, collect_system_board_info,
+    detect_cpu_brand, recommended_thermal_profile,
+};
 pub use display::{query_refresh_rates, set_blue_light_filter, set_refresh_rate};
 pub use hw::{ClevoHwService, HwService, MockHwService, create_hw_service, create_hw_service_with_diag};
 pub use models::{

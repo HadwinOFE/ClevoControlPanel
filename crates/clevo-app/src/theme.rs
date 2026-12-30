@@ -63,6 +63,7 @@ pub const ACCENTS: [AccentPalette; 6] = [
     AccentPalette {
         name: "琥珀",
         // sRGB #B05A00 (4.87:1 on white) / #F5A524 (8.17:1 on obsidian)
+        #[allow(clippy::approx_constant)]
         light: rgb(0.4342, 0.1022, 0.0000),
         dark: rgb(0.9131, 0.3763, 0.0176),
     },

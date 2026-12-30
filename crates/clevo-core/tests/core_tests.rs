@@ -1,5 +1,5 @@
 use clevo_core::auto_mode::{AutoModeController, AutoModeOptions, compute_power_index};
-use clevo_core::capabilities::detect_capabilities;
+use clevo_core::capabilities::{detect_capabilities, dsdt_cmd121_supports_subcommand};
 use clevo_core::constants::{self, app_settings};
 use clevo_core::hw::{ClevoHwService, HwService, MockHwService};
 use clevo_core::models::{FanMode, KeyboardZone, PowerMode, RgbColor, TelemetryData};
@@ -14,6 +14,8 @@ struct FakeDchu {
     settings: Mutex<HashMap<i32, Vec<u8>>>,
     commands: Mutex<Vec<(i32, Vec<u8>)>>,
     telemetry: Mutex<Vec<u8>>,
+    cmd4_sub8_resp: Mutex<Option<Vec<u8>>>,
+    dsdt_sub_support: Mutex<HashMap<u8, bool>>,
 }
 
 impl FakeDchu {
@@ -44,6 +46,8 @@ impl FakeDchu {
             settings: Mutex::new(HashMap::new()),
             commands: Mutex::new(Vec::new()),
             telemetry: Mutex::new(telemetry),
+            cmd4_sub8_resp: Mutex::new(None),
+            dsdt_sub_support: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -93,6 +97,22 @@ impl DchuTransport for FakeDchu {
     fn try_send_command(&self, command: i32, payload: &[u8]) -> bool {
         self.commands.lock().unwrap().push((command, payload.to_vec()));
         true
+    }
+
+    fn try_send_command_ex(&self, command: i32, payload: &[u8], out_buf: &mut [u8]) -> bool {
+        if command == 4
+            && payload.first() == Some(&8)
+            && let Some(src) = self.cmd4_sub8_resp.lock().unwrap().as_ref()
+        {
+            let len = out_buf.len().min(src.len());
+            out_buf[..len].copy_from_slice(&src[..len]);
+            return true;
+        }
+        false
+    }
+
+    fn dsdt_supports_cmd121_sub(&self, sub: u8) -> Option<bool> {
+        self.dsdt_sub_support.lock().unwrap().get(&sub).copied()
     }
 }
 
@@ -278,4 +298,190 @@ fn turbo_fan_toggle_does_not_stick_in_maximum_fan_mode() {
         && p.len() == 4
         && p[3] == constants::SUB_POWER_MODE
         && p[0] == 0x02));
+}
+
+#[test]
+fn keyboard_rgb_syncs_sleep_timer_and_all_color_fallback() {
+    let fake = Arc::new(FakeDchu::new());
+    fake.try_write_settings(app_settings::KB_ALL_COLOR, &[12, 34, 56]);
+    fake.try_write_settings(app_settings::KB_SLEEP_TIMER_TRIGGER, &[1]);
+    fake.try_write_settings(app_settings::KB_SLEEP_TIMER_HOUR, &[0]);
+    fake.try_write_settings(app_settings::KB_SLEEP_TIMER_MINUTE, &[0]);
+    fake.try_write_settings(app_settings::KB_SLEEP_TIMER_SECOND, &[45]);
+
+    let hw = ClevoHwService::new(fake.clone());
+    let st = hw.get_keyboard_state();
+    assert_eq!(st.left_color, RgbColor::new(12, 34, 56));
+    assert_eq!(st.middle_color, RgbColor::new(12, 34, 56));
+    assert_eq!(st.right_color, RgbColor::new(12, 34, 56));
+    assert_eq!(st.sleep_timeout_seconds, 45);
+
+    fake.try_write_settings(app_settings::KB_SLEEP_TIMER_TRIGGER, &[0]);
+    let hw_disabled = ClevoHwService::new(fake);
+    assert_eq!(hw_disabled.get_keyboard_state().sleep_timeout_seconds, 0);
+}
+
+#[test]
+fn power_mode_parses_oem_quiet_plus_and_sends_energy_star_and_fan_order() {
+    assert_eq!(PowerMode::from_byte(4), Some(PowerMode::Quiet));
+
+    let fake = Arc::new(FakeDchu::new());
+    fake.try_write_settings(app_settings::POWER_MODE, &[4]);
+    fake.try_write_settings(app_settings::FAN_MODE_QUIET, &[FanMode::Silent as u8]);
+    fake.try_write_settings(app_settings::FAN_OFFSET_QUIET, &[15]);
+
+    let hw = ClevoHwService::new(fake.clone());
+    assert_eq!(hw.get_power_mode(), PowerMode::Quiet);
+
+    let cases = [
+        (PowerMode::Quiet, 1u8),
+        (PowerMode::PowerSaving, 1u8),
+        (PowerMode::Entertainment, 2u8),
+        (PowerMode::Performance, 0u8),
+    ];
+    for (mode, expected_es) in cases {
+        fake.commands.lock().unwrap().clear();
+        hw.set_power_mode(mode).unwrap();
+        let cmds = fake.commands.lock().unwrap();
+        let sub_pos = cmds
+            .iter()
+            .position(|(c, p)| {
+                *c == constants::CMD_SYS_CONTROL
+                    && p.len() == 4
+                    && p[3] == constants::SUB_POWER_MODE
+                    && p[0] == mode as u8
+            })
+            .expect("SUB_POWER_MODE must be sent");
+        let es_pos = cmds
+            .iter()
+            .position(|(c, p)| *c == constants::CMD_ENERGY_STAR && p == &vec![expected_es, 0, 0, 0])
+            .expect("CMD_ENERGY_STAR must be sent");
+        assert!(es_pos > sub_pos, "CMD_ENERGY_STAR must follow SUB_POWER_MODE");
+
+        if mode == PowerMode::Quiet {
+            let off_pos = cmds
+                .iter()
+                .position(|(c, p)| {
+                    *c == constants::CMD_SYS_CONTROL
+                        && p.len() == 4
+                        && p[3] == constants::SUB_FAN_OFFSET
+                })
+                .expect("SUB_FAN_OFFSET must be sent for saved Quiet profile");
+            let fan_pos = cmds
+                .iter()
+                .position(|(c, p)| {
+                    *c == constants::CMD_SYS_CONTROL
+                        && p.len() == 4
+                        && p[3] == constants::SUB_FAN_MODE
+                })
+                .expect("SUB_FAN_MODE must be sent for saved Quiet profile");
+            assert!(
+                off_pos < fan_pos,
+                "SUB_FAN_OFFSET (121:14) must precede SUB_FAN_MODE (121:1)"
+            );
+        }
+    }
+}
+
+#[test]
+fn switching_from_turbo_to_quiet_does_not_overwrite_with_performance() {
+    let fake = Arc::new(FakeDchu::new());
+    let hw = ClevoHwService::new(fake.clone());
+
+    hw.set_turbo_fan(true).unwrap();
+    assert!(hw.get_turbo_fan());
+
+    fake.commands.lock().unwrap().clear();
+    hw.set_power_mode(PowerMode::Quiet).unwrap();
+    assert!(!hw.get_turbo_fan());
+    assert_eq!(hw.get_power_mode(), PowerMode::Quiet);
+
+    let cmds = fake.commands.lock().unwrap();
+    let last_pm = cmds
+        .iter()
+        .rev()
+        .find(|(c, p)| {
+            *c == constants::CMD_SYS_CONTROL && p.len() == 4 && p[3] == constants::SUB_POWER_MODE
+        })
+        .expect("SUB_POWER_MODE must be sent");
+    assert_eq!(last_pm.1[0], PowerMode::Quiet as u8);
+}
+
+#[test]
+fn capability_probe_parses_three_mode_quiet_plus_and_blocks_missing_anti_dust() {
+    let fake = Arc::new(FakeDchu::new());
+    let mut ft = vec![0u8; 256];
+    ft[0] = 1;
+    ft[1] = 0;
+    ft[17] = 0x8D;
+    *fake.cmd4_sub8_resp.lock().unwrap() = Some(ft);
+    fake.dsdt_sub_support
+        .lock()
+        .unwrap()
+        .insert(constants::SUB_ANTI_DUST, false);
+
+    let caps = detect_capabilities(fake.as_ref());
+    assert_eq!(caps.power_mode_mask, 0b1101);
+    assert!(caps.uses_quiet_plus);
+    assert!(!caps.supports_anti_dust);
+    assert!(!caps.supports_power_mode(PowerMode::PowerSaving));
+    assert_eq!(
+        caps.supported_power_modes(),
+        vec![
+            PowerMode::Quiet,
+            PowerMode::Entertainment,
+            PowerMode::Performance
+        ]
+    );
+
+    let hw = ClevoHwService::new(fake.clone());
+    hw.set_power_mode(PowerMode::Quiet).unwrap();
+    let saved = fake
+        .settings
+        .lock()
+        .unwrap()
+        .get(&app_settings::POWER_MODE)
+        .cloned()
+        .unwrap();
+    assert_eq!(saved, vec![4]);
+    {
+        let cmds = fake.commands.lock().unwrap();
+        assert!(cmds.iter().any(|(c, p)| *c == constants::CMD_SYS_CONTROL
+            && p == &vec![0, 0, 0, constants::SUB_POWER_MODE]));
+        assert!(cmds.iter().any(|(c, p)| *c == constants::CMD_ENERGY_STAR
+            && p == &vec![1, 0, 0, 0]));
+    }
+
+    fake.commands.lock().unwrap().clear();
+    assert!(hw.trigger_anti_dust().is_err());
+    assert!(fake.commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn dsdt_cmd121_scanner_detects_present_and_absent_anti_dust() {
+    let without_anti_dust = [
+        0x93, 0x99, 0x69, 0x00, 0x0A, 0x79, // CMD 121
+        0x93, 0x5F, 0x54, 0x5F, 0x35, 0x0A, 0x19, // SUB 25
+        0x93, 0x99, 0x69, 0x00, 0x0A, 0x13, // next CMD 19
+    ];
+    assert_eq!(
+        dsdt_cmd121_supports_subcommand(&without_anti_dust, constants::SUB_ANTI_DUST),
+        Some(false)
+    );
+
+    let with_anti_dust = [
+        0x93, 0x99, 0x69, 0x00, 0x0A, 0x79, // CMD 121
+        0x93, 0x5F, 0x54, 0x5F, 0x35, 0x0A, 0x19, // SUB 25
+        0x93, 0x5F, 0x54, 0x5F, 0x35, 0x0A, 0x29, // SUB 41
+        0x93, 0x99, 0x69, 0x00, 0x0A, 0x13, // next CMD 19
+    ];
+    assert_eq!(
+        dsdt_cmd121_supports_subcommand(&with_anti_dust, constants::SUB_ANTI_DUST),
+        Some(true)
+    );
+
+    assert_eq!(
+        dsdt_cmd121_supports_subcommand(&[0x00, 0x01, 0x02], constants::SUB_ANTI_DUST),
+        None
+    );
 }

@@ -58,7 +58,10 @@ pub fn create_hw_service() -> Arc<dyn HwService> {
 pub fn create_hw_service_with_diag() -> (Arc<dyn HwService>, crate::diag::HardwareDiagnostics) {
     let (system_manufacturer, system_product, baseboard_product, acpi_clv0001_present, acpi_bridge_bound) =
         crate::diag::collect_system_board_info();
-    let dchu_dll_loaded = DchuNative::global().detected_dll_path().is_some();
+    let cpu_brand = crate::diag::detect_cpu_brand();
+    let dchu_dll_path = DchuNative::global().detected_dll_path();
+    let dchu_dll_loaded = dchu_dll_path.is_some();
+    let dchu_has_data_ex = DchuNative::global().supports_extended_commands();
 
     let dchu_probe_ok = DchuNative::global().probe();
     if dchu_probe_ok {
@@ -69,9 +72,12 @@ pub fn create_hw_service_with_diag() -> (Arc<dyn HwService>, crate::diag::Hardwa
             system_manufacturer,
             system_product,
             baseboard_product,
+            cpu_brand,
             acpi_clv0001_present,
             acpi_bridge_bound,
             dchu_dll_loaded,
+            dchu_dll_path,
+            dchu_has_data_ex,
             dchu_probe_ok: true,
             wmi_clevo_ok: wmi_ok,
             transport: crate::diag::TransportKind::InsydeDchu,
@@ -85,9 +91,12 @@ pub fn create_hw_service_with_diag() -> (Arc<dyn HwService>, crate::diag::Hardwa
             system_manufacturer,
             system_product,
             baseboard_product,
+            cpu_brand,
             acpi_clv0001_present,
             acpi_bridge_bound,
             dchu_dll_loaded,
+            dchu_dll_path,
+            dchu_has_data_ex,
             dchu_probe_ok: false,
             wmi_clevo_ok: true,
             transport: crate::diag::TransportKind::WmiClevoGet,
@@ -99,9 +108,12 @@ pub fn create_hw_service_with_diag() -> (Arc<dyn HwService>, crate::diag::Hardwa
         system_manufacturer,
         system_product,
         baseboard_product,
+        cpu_brand,
         acpi_clv0001_present,
         acpi_bridge_bound,
         dchu_dll_loaded,
+        dchu_dll_path,
+        dchu_has_data_ex,
         dchu_probe_ok: false,
         wmi_clevo_ok: false,
         transport: crate::diag::TransportKind::Mock,
@@ -155,6 +167,67 @@ impl DchuTransport for NativeBridge {
     }
     fn try_send_command_ex(&self, command: i32, payload: &[u8], out_buf: &mut [u8]) -> bool {
         DchuNative::global().try_send_command_ex(command, payload, out_buf)
+    }
+    fn sync_os_power_policy(&self, mode: PowerMode) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::LocalFree;
+            use windows_sys::Win32::System::Power::{
+                PowerGetActiveScheme, PowerSetActiveScheme, PowerWriteACValueIndex,
+                PowerWriteDCValueIndex,
+            };
+            use windows_sys::core::GUID;
+
+            const GUID_PCIEXPRESS_SETTINGS_SUBGROUP: GUID = GUID {
+                data1: 0x501a_4d13,
+                data2: 0x42af,
+                data3: 0x4429,
+                data4: [0x9f, 0xd1, 0xa8, 0x21, 0x8c, 0x26, 0x8e, 0x20],
+            };
+            const GUID_PCIEXPRESS_ASPM_POLICY: GUID = GUID {
+                data1: 0xee12_f906,
+                data2: 0xd277,
+                data3: 0x404b,
+                data4: [0xb6, 0xda, 0xe5, 0xfa, 0x1a, 0x57, 0x6d, 0xf5],
+            };
+
+            let aspm_value: u32 = match mode {
+                PowerMode::Performance => 0,
+                PowerMode::Quiet | PowerMode::PowerSaving | PowerMode::Entertainment => 2,
+            };
+
+            let mut scheme_ptr: *mut GUID = std::ptr::null_mut();
+            // SAFETY: Best-effort sync of PCIe ASPM policy and active scheme reload to match OEM FnKey.exe.
+            unsafe {
+                if PowerGetActiveScheme(std::ptr::null_mut(), &mut scheme_ptr) == 0
+                    && !scheme_ptr.is_null()
+                {
+                    let scheme = *scheme_ptr;
+                    let _ = PowerWriteACValueIndex(
+                        std::ptr::null_mut(),
+                        &scheme,
+                        &GUID_PCIEXPRESS_SETTINGS_SUBGROUP,
+                        &GUID_PCIEXPRESS_ASPM_POLICY,
+                        aspm_value,
+                    );
+                    let _ = PowerWriteDCValueIndex(
+                        std::ptr::null_mut(),
+                        &scheme,
+                        &GUID_PCIEXPRESS_SETTINGS_SUBGROUP,
+                        &GUID_PCIEXPRESS_ASPM_POLICY,
+                        aspm_value,
+                    );
+                    let _ = PowerSetActiveScheme(std::ptr::null_mut(), &scheme);
+                    LocalFree(scheme_ptr.cast());
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = mode;
+    }
+    fn dsdt_supports_cmd121_sub(&self, sub: u8) -> Option<bool> {
+        let dsdt = crate::capabilities::read_host_dsdt_bytes()?;
+        crate::capabilities::dsdt_cmd121_supports_subcommand(&dsdt, sub)
     }
 }
 
@@ -273,6 +346,21 @@ impl ClevoHwService {
         let _ = self.write_setting(app_settings::TURBO_FAN_STATUS, 0);
         let _ = self.send_turbo_mask(false);
     }
+
+    fn energy_star_value(mode: PowerMode) -> u32 {
+        match mode {
+            PowerMode::Performance => 0,
+            PowerMode::PowerSaving | PowerMode::Quiet => 1,
+            PowerMode::Entertainment => 2,
+        }
+    }
+
+    fn send_energy_star(&self, mode: PowerMode) {
+        let value = Self::energy_star_value(mode);
+        let _ = self
+            .native
+            .try_send_command(constants::CMD_ENERGY_STAR, &value.to_le_bytes());
+    }
 }
 
 impl HwService for ClevoHwService {
@@ -306,7 +394,19 @@ impl HwService for ClevoHwService {
             .native
             .try_write_settings(Self::fan_offset_profile_key(s.power_mode), &[s.fan_offset]);
 
-        self.write_setting(app_settings::POWER_MODE, mode as u8)?;
+        // Clear turbo status BEFORE sending SUB_POWER_MODE so we never overwrite the target
+        // mode with a trailing 121:25=2 (Performance) packet.
+        if mode != PowerMode::Performance && s.turbo_fan {
+            s.turbo_fan = false;
+            let _ = self.write_setting(app_settings::TURBO_FAN_STATUS, 0);
+        }
+
+        let stored_mode = if mode == PowerMode::Quiet && self.capabilities.uses_quiet_plus {
+            4
+        } else {
+            mode as u8
+        };
+        self.write_setting(app_settings::POWER_MODE, stored_mode)?;
 
         let mut payload = u32::from(mode as u8);
         if mode == PowerMode::Performance
@@ -319,19 +419,11 @@ impl HwService for ClevoHwService {
         self.send_sub_command(constants::SUB_POWER_MODE, payload)?;
         s.power_mode = mode;
 
-        if mode == PowerMode::Quiet && s.turbo_fan {
-            self.disarm_turbo_locked(&mut s);
-        }
+        // Match OEM FnKey.exe sequence: Energy Star (CMD 79), OS ASPM/plan reload,
+        // then fan offset (121:14) before fan mode (121:1).
+        self.send_energy_star(mode);
+        self.native.sync_os_power_policy(mode);
 
-        if let Some(saved_fan) = self
-            .native
-            .try_read_settings(Self::fan_mode_profile_key(mode), 1)
-            .and_then(|d| FanMode::from_byte(d[0]))
-        {
-            s.fan_mode = saved_fan;
-            let _ = self.write_setting(app_settings::FAN_MODE, saved_fan as u8);
-            let _ = self.send_sub_command(constants::SUB_FAN_MODE, u32::from(saved_fan as u8));
-        }
         if let Some(saved_off) = self
             .native
             .try_read_settings(Self::fan_offset_profile_key(mode), 1)
@@ -340,6 +432,15 @@ impl HwService for ClevoHwService {
             s.fan_offset = clamped;
             let _ = self.write_setting(app_settings::FAN_OFFSET, clamped);
             let _ = self.send_sub_command(constants::SUB_FAN_OFFSET, Self::scale_fan_offset(clamped));
+        }
+        if let Some(saved_fan) = self
+            .native
+            .try_read_settings(Self::fan_mode_profile_key(mode), 1)
+            .and_then(|d| FanMode::from_byte(d[0]))
+        {
+            s.fan_mode = saved_fan;
+            let _ = self.write_setting(app_settings::FAN_MODE, saved_fan as u8);
+            let _ = self.send_sub_command(constants::SUB_FAN_MODE, u32::from(saved_fan as u8));
         }
 
         Ok(())
@@ -412,6 +513,7 @@ impl HwService for ClevoHwService {
                 payload |= 0x80;
             }
             let _ = self.send_sub_command(constants::SUB_POWER_MODE, payload);
+            self.send_energy_star(s.power_mode);
             let _ = self.send_sub_command(constants::SUB_FAN_MODE, u32::from(s.fan_mode as u8));
         }
         Ok(())
@@ -564,6 +666,9 @@ impl HwService for ClevoHwService {
     }
 
     fn trigger_anti_dust(&self) -> Result<(), HwError> {
+        if !self.capabilities.supports_anti_dust {
+            return Err(HwError::new("当前机型 BIOS/EC 不支持风扇反吹除尘"));
+        }
         self.send_sub_command(constants::SUB_ANTI_DUST, 1)
     }
 }

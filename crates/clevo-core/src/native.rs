@@ -25,10 +25,15 @@ pub trait DchuTransport: Send + Sync {
     fn last_error_detail(&self) -> Option<String> {
         None
     }
+    fn sync_os_power_policy(&self, _mode: crate::models::PowerMode) {}
+    fn dsdt_supports_cmd121_sub(&self, _sub: u8) -> Option<bool> {
+        None
+    }
 }
 
 struct LoadedDchu {
     _lib: Library,
+    path: PathBuf,
     get_int: FnGetDchuDataInteger,
     get_buf: FnGetDchuDataBuffer,
     set_data: FnSetDchuData,
@@ -41,49 +46,73 @@ struct LoadedDchu {
 unsafe impl Send for LoadedDchu {}
 unsafe impl Sync for LoadedDchu {}
 
-impl LoadedDchu {
-    fn try_load() -> Option<Self> {
-        for path in candidate_dll_paths() {
-            if !path.exists() {
-                continue;
-            }
-            // SAFETY: Loading OEM InsydeDCHU.dll from known local or OEM paths.
-            if let Ok(lib) = unsafe { Library::new(&path) } {
-                unsafe {
-                    let get_int: Symbol<FnGetDchuDataInteger> =
-                        lib.get(b"GetDCHU_Data_Integer\0").ok()?;
-                    let get_buf: Symbol<FnGetDchuDataBuffer> =
-                        lib.get(b"GetDCHU_Data_Buffer\0").ok()?;
-                    let set_data: Symbol<FnSetDchuData> = lib.get(b"SetDCHU_Data\0").ok()?;
-                    let set_data_ex = lib
-                        .get::<FnSetDchuDataEx>(b"SetDCHU_DataEx\0")
-                        .ok()
-                        .map(|s| *s);
-                    let read_settings: Symbol<FnReadAppSettings> =
-                        lib.get(b"ReadAppSettings\0").ok()?;
-                    let write_settings: Symbol<FnWriteAppSettings> =
-                        lib.get(b"WriteAppSettings\0").ok()?;
-
-                    return Some(Self {
-                        get_int: *get_int,
-                        get_buf: *get_buf,
-                        set_data: *set_data,
-                        set_data_ex,
-                        read_settings: *read_settings,
-                        write_settings: *write_settings,
-                        _lib: lib,
-                    });
-                }
-            }
+fn select_preferred_candidate<T>(candidates: impl IntoIterator<Item = (T, bool)>) -> Option<T> {
+    let mut fallback: Option<T> = None;
+    for (item, has_data_ex) in candidates {
+        if has_data_ex {
+            return Some(item);
         }
-        None
+        if fallback.is_none() {
+            fallback = Some(item);
+        }
+    }
+    fallback
+}
+
+impl LoadedDchu {
+    fn load_from_path(path: &PathBuf) -> Option<Self> {
+        // SAFETY: Loading OEM InsydeDCHU.dll from known local or OEM paths.
+        let lib = unsafe { Library::new(path) }.ok()?;
+        unsafe {
+            let get_int: Symbol<FnGetDchuDataInteger> =
+                lib.get(b"GetDCHU_Data_Integer\0").ok()?;
+            let get_buf: Symbol<FnGetDchuDataBuffer> =
+                lib.get(b"GetDCHU_Data_Buffer\0").ok()?;
+            let set_data: Symbol<FnSetDchuData> = lib.get(b"SetDCHU_Data\0").ok()?;
+            let set_data_ex = lib
+                .get::<FnSetDchuDataEx>(b"SetDCHU_DataEx\0")
+                .ok()
+                .map(|s| *s);
+            let read_settings: Symbol<FnReadAppSettings> =
+                lib.get(b"ReadAppSettings\0").ok()?;
+            let write_settings: Symbol<FnWriteAppSettings> =
+                lib.get(b"WriteAppSettings\0").ok()?;
+
+            Some(Self {
+                path: path.clone(),
+                get_int: *get_int,
+                get_buf: *get_buf,
+                set_data: *set_data,
+                set_data_ex,
+                read_settings: *read_settings,
+                write_settings: *write_settings,
+                _lib: lib,
+            })
+        }
+    }
+
+    fn try_load() -> Option<Self> {
+        let loaded = candidate_dll_paths()
+            .into_iter()
+            .filter(|p| p.exists())
+            .filter_map(|p| {
+                let dchu = Self::load_from_path(&p)?;
+                let has_ex = dchu.set_data_ex.is_some();
+                Some((dchu, has_ex))
+            });
+        select_preferred_candidate(loaded)
     }
 }
 
 fn candidate_dll_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    // 1. Prefer OEM / driver-installed InsydeDCHU.dll so it matches the host AcpiBridge driver.
-    paths.push(PathBuf::from(r"C:\Windows\System32\InsydeDCHU.dll"));
+    let mut paths = vec![
+        // 1. Prefer newer ControlCenter DCHU/AppInstall DLLs that export SetDCHU_DataEx,
+        //    then fall back to System32 / DriverStore / root ControlCenter DLLs.
+        PathBuf::from(r"C:\Program Files (x86)\ControlCenter\DCHU\InsydeDCHU.dll"),
+        PathBuf::from(r"C:\Program Files\ControlCenter\DCHU\InsydeDCHU.dll"),
+        PathBuf::from(r"C:\Program Files (x86)\ControlCenter\AppInstall\InsydeDCHU.dll"),
+        PathBuf::from(r"C:\Windows\System32\InsydeDCHU.dll"),
+    ];
     if let Ok(entries) = std::fs::read_dir(r"C:\Windows\System32\DriverStore\FileRepository") {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
@@ -101,9 +130,6 @@ fn candidate_dll_paths() -> Vec<PathBuf> {
     }
     paths.push(PathBuf::from(
         r"C:\Program Files (x86)\ControlCenter\InsydeDCHU.dll",
-    ));
-    paths.push(PathBuf::from(
-        r"C:\Program Files (x86)\ControlCenter\DCHU\InsydeDCHU.dll",
     ));
     paths.push(PathBuf::from(
         r"C:\Program Files\ControlCenter\InsydeDCHU.dll",
@@ -129,6 +155,14 @@ fn candidate_dll_paths() -> Vec<PathBuf> {
     paths
 }
 
+fn interpret_dchu_send_result(used_ex: bool, rc: i32, last_err: u32) -> bool {
+    if used_ex {
+        rc != 0 && last_err == 0
+    } else {
+        rc != 0 || last_err == 0
+    }
+}
+
 /// Production transport for InsydeDCHU.dll. Serializes every native call so the
 /// ACPI bridge is never entered concurrently.
 pub struct DchuNative {
@@ -150,14 +184,11 @@ impl DchuNative {
     }
 
     pub fn detected_dll_path(&self) -> Option<String> {
-        if self.loaded().is_none() {
-            return None;
-        }
-        candidate_dll_paths()
-            .into_iter()
-            .find(|p| p.exists())
-            .map(|p| p.display().to_string())
-            .or_else(|| Some("InsydeDCHU.dll".to_string()))
+        self.loaded().map(|d| d.path.display().to_string())
+    }
+
+    pub fn supports_extended_commands(&self) -> bool {
+        self.loaded().is_some_and(|d| d.set_data_ex.is_some())
     }
 }
 
@@ -251,8 +282,22 @@ impl DchuTransport for DchuNative {
             return false;
         };
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: `payload` has `payload.len()` readable bytes.
-        unsafe { (dchu.set_data)(command, payload.as_ptr(), payload.len() as i32) != 0 }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+            unsafe { SetLastError(0) };
+            // SAFETY: Follow OEM FnKey.exe by using SetDCHU_Data for standard command writes
+            // (121:*, 79, 103, ...). SetDCHU_DataEx always returns `command` even when
+            // DeviceIoControl fails, whereas SetDCHU_Data returns the ACPI integer directly.
+            let rc = unsafe { (dchu.set_data)(command, payload.as_ptr(), payload.len() as i32) };
+            let err = unsafe { GetLastError() };
+            interpret_dchu_send_result(false, rc, err)
+        }
+        #[cfg(not(windows))]
+        {
+            // SAFETY: `payload` has `payload.len()` readable bytes.
+            unsafe { (dchu.set_data)(command, payload.as_ptr(), payload.len() as i32) != 0 }
+        }
     }
 
     fn try_send_command_ex(&self, command: i32, payload: &[u8], out_buf: &mut [u8]) -> bool {
@@ -269,17 +314,70 @@ impl DchuTransport for DchuNative {
         let mut req = vec![0u8; payload.len().max(4096)];
         req[..payload.len()].copy_from_slice(payload);
         let mut resp = vec![0u8; 4096];
-        // SAFETY: `req` and `resp` are 4096-byte zeroed buffers so larger EC replies cannot overflow.
-        let rc = unsafe {
-            set_data_ex(
-                command,
-                req.as_ptr(),
-                payload.len() as i32,
-                resp.as_mut_ptr(),
-            )
-        };
-        let copy_len = out_buf.len().min(resp.len());
-        out_buf[..copy_len].copy_from_slice(&resp[..copy_len]);
-        rc != 0
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+            unsafe { SetLastError(0) };
+            // SAFETY: `req` and `resp` are 4096-byte zeroed buffers so larger EC replies cannot overflow.
+            let rc = unsafe {
+                set_data_ex(
+                    command,
+                    req.as_ptr(),
+                    payload.len() as i32,
+                    resp.as_mut_ptr(),
+                )
+            };
+            let err = unsafe { GetLastError() };
+            let copy_len = out_buf.len().min(resp.len());
+            out_buf[..copy_len].copy_from_slice(&resp[..copy_len]);
+            interpret_dchu_send_result(true, rc, err)
+        }
+        #[cfg(not(windows))]
+        {
+            // SAFETY: `req` and `resp` are 4096-byte zeroed buffers so larger EC replies cannot overflow.
+            let rc = unsafe {
+                set_data_ex(
+                    command,
+                    req.as_ptr(),
+                    payload.len() as i32,
+                    resp.as_mut_ptr(),
+                )
+            };
+            let copy_len = out_buf.len().min(resp.len());
+            out_buf[..copy_len].copy_from_slice(&resp[..copy_len]);
+            rc != 0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{interpret_dchu_send_result, select_preferred_candidate};
+
+    #[test]
+    fn prefers_candidate_with_set_dchu_data_ex() {
+        assert_eq!(
+            select_preferred_candidate([("old_driverstore", false), ("new_dchu", true)]),
+            Some("new_dchu")
+        );
+        assert_eq!(
+            select_preferred_candidate([("first_basic", false), ("second_basic", false)]),
+            Some("first_basic")
+        );
+        assert_eq!(
+            select_preferred_candidate([("first_ex", true), ("second_ex", true)]),
+            Some("first_ex")
+        );
+        assert_eq!(select_preferred_candidate::<&str>([]), None);
+    }
+
+    #[test]
+    fn interprets_zero_return_with_no_win32_error_as_success() {
+        assert!(interpret_dchu_send_result(true, 121, 0));
+        assert!(!interpret_dchu_send_result(true, 0, 0));
+        assert!(!interpret_dchu_send_result(true, 121, 5));
+        assert!(interpret_dchu_send_result(false, 0, 0));
+        assert!(!interpret_dchu_send_result(false, 0, 5));
+        assert!(interpret_dchu_send_result(false, 121, 0));
     }
 }

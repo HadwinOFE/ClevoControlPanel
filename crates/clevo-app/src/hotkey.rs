@@ -86,6 +86,10 @@ const fn default_fan_animation() -> bool {
     true
 }
 
+const fn default_restore_power_mode_on_startup() -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub hotkey: HotkeyBinding,
@@ -96,6 +100,8 @@ pub struct AppConfig {
     pub glass_transparency: f32,
     #[serde(default = "default_fan_animation")]
     pub fan_animation: bool,
+    #[serde(default = "default_restore_power_mode_on_startup")]
+    pub restore_power_mode_on_startup: bool,
     #[serde(default)]
     pub custom_fan_curve: Option<[(u8, u8); 6]>,
 }
@@ -109,6 +115,7 @@ impl Default for AppConfig {
             minimize_to_tray: true,
             glass_transparency: default_glass_transparency(),
             fan_animation: default_fan_animation(),
+            restore_power_mode_on_startup: default_restore_power_mode_on_startup(),
             custom_fan_curve: None,
         }
     }
@@ -359,7 +366,7 @@ mod win_ipc {
         INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_NONE, OPEN_EXISTING,
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Threading::{
@@ -521,7 +528,7 @@ mod win_ipc {
                 CreateFileW(
                     dev_path.as_ptr(),
                     GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_NONE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
                     std::ptr::null(),
                     OPEN_EXISTING,
                     0,
