@@ -53,7 +53,10 @@
   </tr>
   <tr>
     <td align="center"><b>⚙️ 设置（外观 / 主题切换 / 自启 / 全局热键）</b><br><img src="docs/preview-settings.jpg" alt="系统设置" width="420"/></td>
-    <td align="center"><b>🌙 深色曜石模式（历史时间轴回看）</b><br><img src="docs/preview-dark.jpg" alt="深色模式与历史平移" width="420"/></td>
+    <td align="center"><b>ℹ️ 关于（版本 / 验证机型 / 贡献者与开源致谢）</b><br><img src="docs/preview-about.jpg" alt="关于软件" width="420"/></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><b>🌙 深色曜石模式（历史时间轴回看）</b><br><img src="docs/preview-dark.jpg" alt="深色模式与历史平移" width="420"/></td>
   </tr>
 </table>
 
