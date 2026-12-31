@@ -7,10 +7,10 @@
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-Rune_GPU_(Liquid_Glass)-38bdf8)](https://github.com/anomalyco/rune)
 [![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-0078d4?logo=windows)](https://www.microsoft.com/windows)
-[![Release](https://img.shields.io/badge/Release-v2.1.0-22c55e)](https://github.com/xukuncai-hub/ClevoControlPanel/releases/tag/v2.1.0)
+[![Release](https://img.shields.io/badge/Release-v2.2.0-22c55e)](https://github.com/xukuncai-hub/ClevoControlPanel/releases/tag/v2.2.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](LICENSE)
 
-替代笨重的 UWP 原厂 Control Center —— 原生单文件（约 **41 MB**），毫秒级冷启动，直接通过 `InsydeDCHU` / `ACPI` / `Win32` 控制硬件 EC；采用 **实色不透明界面 + 局部 GPU 液态玻璃交互控件**，最小化到托盘后自动裁剪内存工作集。
+替代笨重的 UWP 原厂 Control Center —— 原生单文件（约 **25 MB**），毫秒级冷启动，直接通过 `InsydeDCHU` / `ACPI` / `Win32` 控制硬件 EC；采用 **实色不透明界面 + 局部 GPU 液态玻璃交互控件**，最小化到托盘后自动裁剪内存工作集。
 
 </div>
 
@@ -103,6 +103,23 @@
 
 ---
 
+## 更新亮点（v2.2.0）
+
+- **新增机型适配（PR #2）**：适配 **COLORFIRE MEOW R16 24H（Ryzen 9 7845HX）** 的 3 档性能模式、`quiet_plus`、BIOS 特性表/DSDT 能力探测（自动隐藏不支持的一键除尘）、AMD HX 温度阈值及可选开机恢复性能模式。
+- **稳定性与底层修复**：
+  - 修复 `CLEVO_GET` WMI 回退通道遥测返回值与 Package 12 字节布局错位问题。
+  - 修复切换风扇模式退出 Turbo 时覆盖当前性能模式的问题，统一走 `restore_power_mode_locked()`。
+  - 遥测读取偶发失败时跳过当帧，避免温度趋势图出现 `0°C` 尖刺或重置高温熔断计数。
+  - 配置文件写入改为原子替换（写 `.tmp` 后 `rename`），防止异常退出损坏配置。
+- **性能与并发优化**：
+  - `DchuNative` 互斥锁内复用 4096 字节通信缓冲，减少高频堆分配。
+  - 实机性能/风扇模式切换与 EC 曲线拖动改为单一后台 FIFO 命令队列，避免连点乱序与 UI 掉帧。
+  - 启动恢复电源模式改为独立线程异步执行，不阻塞键鼠空闲监听和首轮遥测。
+  - Release 构建启用 `lto = "thin"` 与 `codegen-units = 1`。
+- **代码架构整理**：拆分原 3,548 行 `views.rs` 为 `views/{mod,overview,cooling,lighting,devices,settings,components}.rs`，并合并 `build.rs` 与 `tray.rs` 的图标光栅化逻辑到 `icon_raster.rs`。
+
+---
+
 ## 更新亮点（v2.1.0）
 
 - **全新界面架构**：移除右侧固定遥测栏，合并为「**概览 · 散热 · 灯效 · 设备 · 设置**」5 页全宽双主卡布局；底部居中悬浮液态玻璃胶囊导航 + 顶栏迷你温度胶囊。
@@ -118,7 +135,7 @@
 
 ### 1. 下载程序
 前往 [Releases](https://github.com/xukuncai-hub/ClevoControlPanel/releases/latest) 下载：
-- **`ClevoControlPanel-v2.1.0-win-x64.zip`**：解压到任意目录后运行 `clevo-app.exe`；
+- **`ClevoControlPanel-v2.2.0-win-x64.zip`**：解压到任意目录后运行 `clevo-app.exe`；
 - 或直接下载单文件 **`clevo-app.exe`**。
 
 ### 2. 直接运行（自动识别系统驱动与 DLL）
@@ -138,6 +155,7 @@
 - **缺少 DLL**：请确保电脑已安装本机对应的官方 Control Center 或 `AcpiBridge` 驱动（只需装驱动，无需打开原厂 UWP 界面）；或自行从本机原厂驱动包中提取 `InsydeDCHU.dll` 放到 `clevo-app.exe` 同级目录。
 - **风扇 / 性能模式被原厂服务重置**：右键 **以管理员身份运行** `clevo-app.exe`，前往「**设置 → 原厂服务 (`CCDCHUService`)**」将其挂起即可（仅此操作需要管理员权限，日常运行无需 UAC）。
 - **自定义数据与开机自启**：配置文件与自定义二维 EC 曲线保存在 `%APPDATA%\ClevoControlPanel\config.json`；在「设置」中开启「开机自动启动」即可登录时静默驻留托盘（`Ctrl + Q` 全局唤起/隐藏）。
+- **启动恢复性能模式（默认关闭）**：仅针对部分重启后 EC 冷启动锁频的机型（如 `MEOW R16 24H`）；开启后会在启动软件时于后台重发上次保存的性能模式（EC 未就绪时 1.5 秒后自动重试一次），正常机型保持关闭即可。
 
 ---
 
@@ -178,9 +196,10 @@ cargo build --release -p clevo-app
 │           ├── glass_fx.rs     # rune-fx 局部 GPU 液态玻璃合成器与光学透镜参数
 │           ├── theme.rs        # 浅/深色线性 RGB 主题与 6 套强调色
 │           ├── widgets.rs      # 旋转涡轮风扇、环形表盘、可拖拽 EC 曲线与温度趋势图
-│           ├── views.rs        # 5 页全宽双主卡界面与悬浮液态玻璃导航
+│           ├── views/          # 按页面拆分的 5 页界面、悬浮导航与公共控件
 │           ├── state.rs        # 应用状态、曲线插值与历史采样缓冲
 │           ├── hotkey.rs       # 配置持久化与全局热键守护进程
+│           ├── icon_raster.rs  # 应用/托盘图标共享光栅化函数
 │           ├── icons.rs        # 矢量图标与 9 叶涡轮转子路径
 │           ├── tray.rs         # 系统托盘菜单与图标
 │           └── main.rs         # 窗口启动、后台采样调度与单元测试
@@ -196,7 +215,7 @@ cargo build --release -p clevo-app
 
 | 项目 | 说明 |
 | :--- | :--- |
-| **当前版本** | `v2.1.0` |
+| **当前版本** | `v2.2.0` |
 | **技术栈** | Rust 2024 · [Rune GPU UI](https://github.com/anomalyco/rune) · `rune-fx` WGPU 液态玻璃 |
 | **作者** | **xukuncai** |
 | **联系邮箱** | `xukuncai0001@gmail.com` |

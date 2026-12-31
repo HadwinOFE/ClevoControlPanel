@@ -485,3 +485,30 @@ fn dsdt_cmd121_scanner_detects_present_and_absent_anti_dust() {
         None
     );
 }
+
+#[test]
+fn exiting_turbo_via_fan_mode_restores_active_power_mode() {
+    let fake = Arc::new(FakeDchu::new());
+    let hw = ClevoHwService::new(fake.clone());
+
+    hw.set_power_mode(PowerMode::Quiet).unwrap();
+    hw.set_turbo_fan(true).unwrap();
+    fake.commands.lock().unwrap().clear();
+
+    hw.set_fan_mode(FanMode::Silent).unwrap();
+    assert!(!hw.get_turbo_fan());
+    assert_eq!(hw.get_power_mode(), PowerMode::Quiet);
+    assert_eq!(hw.get_fan_mode(), FanMode::Silent);
+
+    let cmds = fake.commands.lock().unwrap();
+    let power_cmds: Vec<u8> = cmds
+        .iter()
+        .filter(|(c, p)| *c == constants::CMD_SYS_CONTROL && p.get(3) == Some(&constants::SUB_POWER_MODE))
+        .map(|(_, p)| p[0])
+        .collect();
+    assert_eq!(
+        power_cmds.last().copied(),
+        Some(PowerMode::Quiet as u8),
+        "last SUB_POWER_MODE packet after exiting turbo via fan mode must restore Quiet, got {power_cmds:?}"
+    );
+}

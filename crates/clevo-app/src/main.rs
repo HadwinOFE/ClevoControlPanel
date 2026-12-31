@@ -2,6 +2,7 @@
 
 mod glass_fx;
 mod hotkey;
+mod icon_raster;
 mod icons;
 mod state;
 mod theme;
@@ -90,6 +91,13 @@ fn main() {
             }),
             ("settings", |s| {
                 s.tab = Tab::Settings;
+            }),
+            ("about", |s| {
+                s.tab = Tab::About;
+            }),
+            ("about-dark", |s| {
+                s.dark = true;
+                s.tab = Tab::About;
             }),
             ("dark", |s| {
                 s.dark = true;
@@ -193,18 +201,21 @@ fn main() {
             };
             hotkey::spawn_global_hotkey_listener(hotkey_ctrl, bg_handle.clone());
 
-            if should_restore
-                && let Err(err) = apply_startup_power_mode_restore(
-                    hw.as_ref(),
-                    startup_mode,
-                    Duration::from_millis(1500),
-                )
-                && let Ok(mut g) = bg.lock()
-            {
-                g.pending_hw_error = Some(format!("启动恢复性能模式失败：{err}"));
-            }
-
             spawn_keyboard_idle_hook();
+            if should_restore {
+                let hw_restore = Arc::clone(&hw);
+                let bg_restore = Arc::clone(&bg);
+                std::thread::spawn(move || {
+                    if let Err(err) = apply_startup_power_mode_restore(
+                        hw_restore.as_ref(),
+                        startup_mode,
+                        Duration::from_millis(1500),
+                    ) && let Ok(mut g) = bg_restore.lock()
+                    {
+                        g.pending_hw_error = Some(format!("启动恢复性能模式失败：{err}"));
+                    }
+                });
+            }
             let cpu_sampler = CpuLoadSampler::new();
             let start = Instant::now();
             let mut tick_count: u64 = 0;
@@ -292,7 +303,9 @@ fn main() {
                     tick_count.is_multiple_of(20)
                 };
                 if poll_due {
-                    let telemetry = hw.read_telemetry().unwrap_or_default();
+                    let Ok(telemetry) = hw.read_telemetry() else {
+                        continue;
+                    };
                     let power_mode = hw.get_power_mode();
                     let (cpu_load, metrics, pwr) = if visible {
                         let raw_load = cpu_sampler.sample();
@@ -612,24 +625,36 @@ mod tests {
         let mut rt = Runtime::new(AppState::new(false), root_view, (920.0, 640.0), env);
         rt.frame(0.0);
 
-        // Drag power-mode-bar from Quiet (slot 0) to Performance (slot 3)
+        // Drag power-mode-bar from Quiet (slot 0) to Performance (slot 3):
+        // must NOT switch while dragging, only after pointer release.
+        let initial_mode = rt.state.power_mode;
         let (qx, qy) = rt.find("power-quiet").expect("power-quiet");
         let (px, _) = rt.find("power-performance").expect("power-performance");
         rt.pointer_down(qx, qy);
         rt.pointer_move((qx + px) * 0.5, qy);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.power_drag_frac.is_some());
+        assert_eq!(rt.state.power_mode, initial_mode);
         rt.pointer_move(px, qy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.power_mode, initial_mode);
         rt.pointer_up(px, qy);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.power_mode, clevo_core::PowerMode::Performance);
         assert!(rt.state.power_drag_frac.is_none());
 
-        // Switch to Cooling and drag fan-mode-bar from Auto to Silent
+        // Drag bottom nav capsule from Performance to Cooling: only switches on release.
+        let (nx0, ny0) = rt.find("nav-performance").expect("nav-performance");
         let (cx, cy) = rt.find("nav-cooling").expect("nav-cooling");
-        rt.pointer_down(cx, cy);
+        rt.pointer_down(nx0, ny0);
+        rt.pointer_move(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.nav_drag_x.is_some());
+        assert_eq!(rt.state.tab, Tab::Performance);
         rt.pointer_up(cx, cy);
         rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tab, Tab::Cooling);
+        assert!(rt.state.nav_drag_x.is_none());
 
         let (ax, ay) = rt.find("fan-auto").expect("fan-auto");
         let (sx, _) = rt.find("fan-silent").expect("fan-silent");
@@ -637,6 +662,7 @@ mod tests {
         rt.pointer_move(sx, ay);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.fan_drag_frac.is_some());
+        assert_eq!(rt.state.fan_mode, clevo_core::FanMode::Auto);
         rt.pointer_up(sx, ay);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.fan_mode, clevo_core::FanMode::Silent);
@@ -661,6 +687,15 @@ mod tests {
         rt.pointer_up(tx, ty);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.tab, Tab::Performance);
+
+        // Clicking About tab opens the About page with repo/release buttons.
+        let (abx, aby) = rt.find("nav-about").expect("nav-about");
+        rt.pointer_down(abx, aby);
+        rt.pointer_up(abx, aby);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.tab, Tab::About);
+        assert!(rt.find("about-open-repo").is_some());
+        assert!(rt.find("about-open-releases").is_some());
     }
 
     #[test]

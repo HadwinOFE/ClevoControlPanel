@@ -19,15 +19,17 @@ pub enum Tab {
     Lighting,
     Devices,
     Settings,
+    About,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Performance,
         Tab::Cooling,
         Tab::Lighting,
         Tab::Devices,
         Tab::Settings,
+        Tab::About,
     ];
 
     pub fn label(self) -> &'static str {
@@ -37,6 +39,7 @@ impl Tab {
             Self::Lighting => "键盘灯效",
             Self::Devices => "设备与电池",
             Self::Settings => "系统与设置",
+            Self::About => "关于软件",
         }
     }
 
@@ -47,6 +50,7 @@ impl Tab {
             Self::Lighting => "nav-lighting",
             Self::Devices => "nav-devices",
             Self::Settings => "nav-settings",
+            Self::About => "nav-about",
         }
     }
 }
@@ -162,6 +166,34 @@ pub struct TelemetrySnapshot {
     pub pending_hw_error: Option<String>,
 }
 
+enum HwCommand {
+    PowerMode(PowerMode),
+    FanMode(FanMode),
+    FanOffset(u8),
+}
+
+fn spawn_hw_command_worker(
+    hw: Arc<dyn HwService>,
+    bg: Arc<Mutex<BgShared>>,
+) -> std::sync::mpsc::Sender<HwCommand> {
+    let (tx, rx) = std::sync::mpsc::channel::<HwCommand>();
+    std::thread::spawn(move || {
+        while let Ok(cmd) = rx.recv() {
+            let res = match cmd {
+                HwCommand::PowerMode(mode) => hw.set_power_mode(mode),
+                HwCommand::FanMode(mode) => hw.set_fan_mode(mode),
+                HwCommand::FanOffset(offset) => hw.set_fan_offset(offset),
+            };
+            if let Err(e) = res
+                && let Ok(mut g) = bg.lock()
+            {
+                g.pending_hw_error = Some(e.message);
+            }
+        }
+    });
+    tx
+}
+
 pub struct AppState {
     pub hw: Arc<dyn HwService>,
     pub bg: Arc<Mutex<BgShared>>,
@@ -236,6 +268,7 @@ pub struct AppState {
     last_kb_drag_send: Option<Instant>,
     last_fan_drag_send: Option<Instant>,
     last_mode_change_at: Option<Instant>,
+    hw_cmd_tx: Option<std::sync::mpsc::Sender<HwCommand>>,
 }
 
 impl AppState {
@@ -346,6 +379,9 @@ impl AppState {
                 .collect()
         };
 
+        let hw_cmd_tx = is_live_hardware
+            .then(|| spawn_hw_command_worker(Arc::clone(&hw), Arc::clone(&bg)));
+
         Self {
             hw,
             bg,
@@ -419,6 +455,7 @@ impl AppState {
             last_kb_drag_send: None,
             last_fan_drag_send: None,
             last_mode_change_at: None,
+            hw_cmd_tx,
         }
     }
 
@@ -574,20 +611,18 @@ impl AppState {
         self.temp_pan_offset = 0;
     }
 
+    fn dispatch_hw_cmd(&self, cmd: HwCommand) {
+        if let Some(tx) = &self.hw_cmd_tx {
+            let _ = tx.send(cmd);
+        }
+    }
+
     pub fn set_power_mode(&mut self, mode: PowerMode) {
         self.last_mode_change_at = Some(Instant::now());
         if self.is_live_hardware {
             self.power_mode = mode;
             self.status_message = None;
-            let hw = Arc::clone(&self.hw);
-            let bg = Arc::clone(&self.bg);
-            std::thread::spawn(move || {
-                if let Err(e) = hw.set_power_mode(mode)
-                    && let Ok(mut g) = bg.lock()
-                {
-                    g.pending_hw_error = Some(e.message);
-                }
-            });
+            self.dispatch_hw_cmd(HwCommand::PowerMode(mode));
             return;
         }
         match self.hw.set_power_mode(mode) {
@@ -621,15 +656,7 @@ impl AppState {
         if self.is_live_hardware {
             self.fan_mode = mode;
             self.status_message = None;
-            let hw = Arc::clone(&self.hw);
-            let bg = Arc::clone(&self.bg);
-            std::thread::spawn(move || {
-                if let Err(e) = hw.set_fan_mode(mode)
-                    && let Ok(mut g) = bg.lock()
-                {
-                    g.pending_hw_error = Some(e.message);
-                }
-            });
+            self.dispatch_hw_cmd(HwCommand::FanMode(mode));
             return;
         }
         match self.hw.set_fan_mode(mode) {
@@ -713,12 +740,18 @@ impl AppState {
                 .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(80));
         if due && !self.turbo_fan && !self.emergency_active {
             self.last_fan_drag_send = Some(now);
-            match self.hw.set_fan_offset(desired_offset) {
-                Ok(()) => {
-                    self.fan_offset = desired_offset;
-                    self.status_message = None;
+            if self.is_live_hardware {
+                self.fan_offset = desired_offset;
+                self.status_message = None;
+                self.dispatch_hw_cmd(HwCommand::FanOffset(desired_offset));
+            } else {
+                match self.hw.set_fan_offset(desired_offset) {
+                    Ok(()) => {
+                        self.fan_offset = desired_offset;
+                        self.status_message = None;
+                    }
+                    Err(e) => self.status_message = Some(e.message),
                 }
-                Err(e) => self.status_message = Some(e.message),
             }
         } else {
             self.fan_offset = desired_offset;
@@ -735,9 +768,14 @@ impl AppState {
         self.fan_offset = 0;
         self.custom_fan_curve = FACTORY_FAN_CURVE;
         self.sync_bg_curve();
-        match self.hw.set_fan_offset(0) {
-            Ok(()) => self.set_status_toast("已恢复出厂 EC 风扇曲线"),
-            Err(e) => self.status_message = Some(e.message),
+        if self.is_live_hardware {
+            self.dispatch_hw_cmd(HwCommand::FanOffset(0));
+            self.set_status_toast("已恢复出厂 EC 风扇曲线");
+        } else {
+            match self.hw.set_fan_offset(0) {
+                Ok(()) => self.set_status_toast("已恢复出厂 EC 风扇曲线"),
+                Err(e) => self.status_message = Some(e.message),
+            }
         }
         self.persist_config();
     }
@@ -760,12 +798,18 @@ impl AppState {
                 .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(75));
         if due {
             self.last_fan_drag_send = Some(now);
-            match self.hw.set_fan_offset(next) {
-                Ok(()) => {
-                    self.fan_offset = next;
-                    self.status_message = None;
+            if self.is_live_hardware {
+                self.fan_offset = next;
+                self.status_message = None;
+                self.dispatch_hw_cmd(HwCommand::FanOffset(next));
+            } else {
+                match self.hw.set_fan_offset(next) {
+                    Ok(()) => {
+                        self.fan_offset = next;
+                        self.status_message = None;
+                    }
+                    Err(e) => self.status_message = Some(e.message),
                 }
-                Err(e) => self.status_message = Some(e.message),
             }
         } else {
             self.fan_offset = next;
@@ -1003,13 +1047,17 @@ impl AppState {
     }
 
     pub fn toggle_oem_service(&mut self) {
+        if !self.oem_installed {
+            self.set_status_toast("原厂服务 CCDCHUService 未安装，无需操作");
+            return;
+        }
         if self.oem_running {
             match oem_service::stop_oem_service() {
                 Ok(()) => {
                     self.oem_running = false;
                     self.set_status_toast("已挂起原厂 CCDCHUService");
                 }
-                Err(e) => self.set_status_toast(format!("挂起失败（需管理员权限）: {e}")),
+                Err(e) => self.set_status_toast(format!("挂起失败：{e}")),
             }
         } else {
             match oem_service::start_oem_service() {
@@ -1017,7 +1065,7 @@ impl AppState {
                     self.oem_running = true;
                     self.set_status_toast("已恢复原厂 CCDCHUService");
                 }
-                Err(e) => self.set_status_toast(format!("恢复失败（需管理员权限）: {e}")),
+                Err(e) => self.set_status_toast(format!("恢复失败：{e}")),
             }
         }
     }

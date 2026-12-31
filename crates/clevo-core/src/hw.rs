@@ -341,10 +341,23 @@ impl ClevoHwService {
         self.send_sub_command(constants::SUB_POWER_MODE, mask)
     }
 
+    fn restore_power_mode_locked(&self, power_mode: PowerMode) {
+        let mut payload = u32::from(power_mode as u8);
+        if power_mode == PowerMode::Performance
+            && let Some(dtt) = self.native.try_read_settings(app_settings::DTT_STATUS, 1)
+            && dtt[0] != 0
+        {
+            payload |= 0x80;
+        }
+        let _ = self.send_sub_command(constants::SUB_POWER_MODE, payload);
+        self.send_energy_star(power_mode);
+    }
+
     fn disarm_turbo_locked(&self, s: &mut ClevoHwState) {
         s.turbo_fan = false;
         let _ = self.write_setting(app_settings::TURBO_FAN_STATUS, 0);
         let _ = self.send_turbo_mask(false);
+        self.restore_power_mode_locked(s.power_mode);
     }
 
     fn energy_star_value(mode: PowerMode) -> u32 {
@@ -505,15 +518,7 @@ impl HwService for ClevoHwService {
             self.write_setting(app_settings::TURBO_FAN_STATUS, 0)?;
             self.send_turbo_mask(false)?;
             // Restore the active power mode & fan mode so EC exits turbo cleanly.
-            let mut payload = u32::from(s.power_mode as u8);
-            if s.power_mode == PowerMode::Performance
-                && let Some(dtt) = self.native.try_read_settings(app_settings::DTT_STATUS, 1)
-                && dtt[0] != 0
-            {
-                payload |= 0x80;
-            }
-            let _ = self.send_sub_command(constants::SUB_POWER_MODE, payload);
-            self.send_energy_star(s.power_mode);
+            self.restore_power_mode_locked(s.power_mode);
             let _ = self.send_sub_command(constants::SUB_FAN_MODE, u32::from(s.fan_mode as u8));
         }
         Ok(())
