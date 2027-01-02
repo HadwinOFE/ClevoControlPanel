@@ -160,16 +160,26 @@ pub fn load_config() -> AppConfig {
     cfg
 }
 
+fn save_config_to(path: &std::path::Path, cfg: &AppConfig) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub fn save_config(cfg: &AppConfig) {
     let Some(path) = config_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        let _ = std::fs::write(path, json);
-    }
+    let _ = save_config_to(&path, cfg);
 }
 
 pub fn vk_name(vk: u32) -> String {
@@ -767,5 +777,28 @@ mod tests {
         };
         let b_a = hotkey_from_key_event(&bare_a).unwrap().unwrap();
         assert_eq!(b_a.vk, b'A' as u32);
+    }
+
+    #[test]
+    fn save_config_to_writes_atomically_without_leaving_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "clevo_cfg_atomic_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("config.json");
+        let cfg = AppConfig {
+            dark: true,
+            accent_idx: 2,
+            ..AppConfig::default()
+        };
+        save_config_to(&path, &cfg).expect("first atomic write");
+        save_config_to(&path, &AppConfig { accent_idx: 4, ..cfg })
+            .expect("overwrite atomic write");
+        let parsed: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed.accent_idx, 4);
+        assert!(parsed.dark);
+        assert!(!path.with_extension("json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

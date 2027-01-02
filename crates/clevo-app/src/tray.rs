@@ -1,42 +1,11 @@
+use crate::icon_raster::render_blue_c_pixels;
 use crate::state::AppState;
 use clevo_core::{HardwareCapabilities, PowerMode};
 use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use std::sync::Arc;
 
 fn render_blue_c_rgba(size: usize) -> Vec<u8> {
-    let mut rgba = vec![0u8; size * size * 4];
-    let center = (size as f32 - 1.0) * 0.5;
-    let outer_r = size as f32 * 0.455;
-    let ring_in = size as f32 * 0.225;
-    let ring_out = size as f32 * 0.320;
-    let gap_x = size as f32 * 0.06;
-    let gap_y = size as f32 * 0.14;
-
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= outer_r + 0.8 {
-                let edge_alpha = ((outer_r + 0.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
-                let on_ring = (ring_in..=ring_out).contains(&dist)
-                    && !(dx > gap_x && dy.abs() < gap_y);
-                if on_ring {
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = edge_alpha;
-                } else {
-                    rgba[idx] = 28;
-                    rgba[idx + 1] = 100;
-                    rgba[idx + 2] = 225;
-                    rgba[idx + 3] = edge_alpha;
-                }
-            }
-        }
-    }
-    rgba
+    render_blue_c_pixels(size, false)
 }
 
 pub fn build_tray_icon() -> TrayIcon {

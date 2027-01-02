@@ -163,10 +163,24 @@ fn interpret_dchu_send_result(used_ex: bool, rc: i32, last_err: u32) -> bool {
     }
 }
 
+struct DchuScratch {
+    req: Box<[u8; 4096]>,
+    resp: Box<[u8; 4096]>,
+}
+
+impl DchuScratch {
+    fn new() -> Self {
+        Self {
+            req: Box::new([0u8; 4096]),
+            resp: Box::new([0u8; 4096]),
+        }
+    }
+}
+
 /// Production transport for InsydeDCHU.dll. Serializes every native call so the
 /// ACPI bridge is never entered concurrently.
 pub struct DchuNative {
-    lock: Mutex<()>,
+    lock: Mutex<DchuScratch>,
     lib: OnceLock<Option<LoadedDchu>>,
 }
 
@@ -174,7 +188,7 @@ impl DchuNative {
     pub fn global() -> &'static Self {
         static INSTANCE: OnceLock<DchuNative> = OnceLock::new();
         INSTANCE.get_or_init(|| Self {
-            lock: Mutex::new(()),
+            lock: Mutex::new(DchuScratch::new()),
             lib: OnceLock::new(),
         })
     }
@@ -310,41 +324,57 @@ impl DchuTransport for DchuNative {
         let Some(set_data_ex) = dchu.set_data_ex else {
             return false;
         };
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut req = vec![0u8; payload.len().max(4096)];
-        req[..payload.len()].copy_from_slice(payload);
-        let mut resp = vec![0u8; 4096];
+        let mut scratch = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut large_req: Option<Vec<u8>> = None;
+        let req_ptr = if payload.len() <= scratch.req.len() {
+            scratch.req.fill(0);
+            scratch.req[..payload.len()].copy_from_slice(payload);
+            scratch.req.as_ptr()
+        } else {
+            let mut req = vec![0u8; payload.len()];
+            req.copy_from_slice(payload);
+            let ptr = req.as_ptr();
+            large_req = Some(req);
+            ptr
+        };
+        scratch.resp.fill(0);
         #[cfg(windows)]
         {
             use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
             unsafe { SetLastError(0) };
-            // SAFETY: `req` and `resp` are 4096-byte zeroed buffers so larger EC replies cannot overflow.
+            // SAFETY: `req_ptr` points to a zeroed buffer of at least `payload.len()` bytes
+            // (and 4096 bytes for standard payloads); `resp` is 4096 zeroed bytes so larger
+            // EC replies cannot overflow.
             let rc = unsafe {
                 set_data_ex(
                     command,
-                    req.as_ptr(),
+                    req_ptr,
                     payload.len() as i32,
-                    resp.as_mut_ptr(),
+                    scratch.resp.as_mut_ptr(),
                 )
             };
             let err = unsafe { GetLastError() };
-            let copy_len = out_buf.len().min(resp.len());
-            out_buf[..copy_len].copy_from_slice(&resp[..copy_len]);
+            drop(large_req);
+            let copy_len = out_buf.len().min(scratch.resp.len());
+            out_buf[..copy_len].copy_from_slice(&scratch.resp[..copy_len]);
             interpret_dchu_send_result(true, rc, err)
         }
         #[cfg(not(windows))]
         {
-            // SAFETY: `req` and `resp` are 4096-byte zeroed buffers so larger EC replies cannot overflow.
+            // SAFETY: `req_ptr` points to a zeroed buffer of at least `payload.len()` bytes
+            // (and 4096 bytes for standard payloads); `resp` is 4096 zeroed bytes so larger
+            // EC replies cannot overflow.
             let rc = unsafe {
                 set_data_ex(
                     command,
-                    req.as_ptr(),
+                    req_ptr,
                     payload.len() as i32,
-                    resp.as_mut_ptr(),
+                    scratch.resp.as_mut_ptr(),
                 )
             };
-            let copy_len = out_buf.len().min(resp.len());
-            out_buf[..copy_len].copy_from_slice(&resp[..copy_len]);
+            drop(large_req);
+            let copy_len = out_buf.len().min(scratch.resp.len());
+            out_buf[..copy_len].copy_from_slice(&scratch.resp[..copy_len]);
             rc != 0
         }
     }

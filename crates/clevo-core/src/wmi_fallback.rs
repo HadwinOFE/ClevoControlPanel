@@ -1,6 +1,29 @@
 use crate::constants;
 use crate::native::DchuTransport;
 
+/// Encodes `CLEVO_GET` WMI fan/temp values into the Package 12 layout expected by
+/// `telemetry::parse_package_12`.
+pub(crate) fn encode_wmi_telemetry_package_12(buffer: &mut [u8], f1: u32, f2: u32, rpms: u32) -> i32 {
+    if buffer.len() < constants::MINIMUM_TELEMETRY_BUFFER_SIZE {
+        return 0;
+    }
+    buffer.fill(0);
+    let raw1 = (rpms & 0xFFFF) as u16;
+    let raw2 = ((rpms >> 16) & 0xFFFF) as u16;
+    let duty1_raw = (f1 & 0xFF) as u8;
+    let duty2_raw = (f2 & 0xFF) as u8;
+    let cpu_t = ((f1 >> 16) & 0xFF) as u8;
+    let gpu_t = ((f2 >> 16) & 0xFF) as u8;
+
+    buffer[2..4].copy_from_slice(&raw1.to_be_bytes());
+    buffer[4..6].copy_from_slice(&raw2.to_be_bytes());
+    buffer[16] = duty1_raw;
+    buffer[18] = cpu_t;
+    buffer[19] = duty2_raw;
+    buffer[21] = gpu_t;
+    1
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -168,42 +191,12 @@ mod imp {
 
         fn read_telemetry(&self, buffer: &mut [u8]) -> i32 {
             let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            if buffer.len() < 16 {
-                return -1;
-            }
             let Some(f1) = exec_clevo_get("Fan1Info", None) else {
-                return -1;
+                return 0;
             };
             let f2 = exec_clevo_get("Fan2Info", None).unwrap_or(0);
             let rpms = exec_clevo_get("GetFan12RPM", None).unwrap_or(0);
-
-            buffer.fill(0);
-            // CLEVO_GET Fan1Info: byte0=duty(0..255), byte2=cpu_temp
-            let d1 = ((f1 & 0xFF) * 100 / 255).min(100) as u8;
-            let d2 = ((f2 & 0xFF) * 100 / 255).min(100) as u8;
-            let cpu_t = ((f1 >> 16) & 0xFF) as u8;
-            let gpu_t = ((f2 >> 16) & 0xFF) as u8;
-
-            let raw1 = (rpms & 0xFFFF) as u16;
-            let raw2 = ((rpms >> 16) & 0xFFFF) as u16;
-            let rpm1 = if raw1 > 0 {
-                (2_156_220u32 / u32::from(raw1)).min(9999) as u16
-            } else {
-                0
-            };
-            let rpm2 = if raw2 > 0 {
-                (2_156_220u32 / u32::from(raw2)).min(9999) as u16
-            } else {
-                0
-            };
-
-            buffer[0] = d1;
-            buffer[1] = d2;
-            buffer[2] = cpu_t;
-            buffer[3] = gpu_t;
-            buffer[6..8].copy_from_slice(&rpm1.to_le_bytes());
-            buffer[8..10].copy_from_slice(&rpm2.to_le_bytes());
-            0
+            encode_wmi_telemetry_package_12(buffer, f1, f2, rpms)
         }
 
         fn try_read_wmi(&self, command: i32) -> Option<i32> {
@@ -298,7 +291,7 @@ mod imp {
             false
         }
         fn read_telemetry(&self, _buffer: &mut [u8]) -> i32 {
-            -1
+            0
         }
         fn try_read_wmi(&self, _command: i32) -> Option<i32> {
             None
@@ -322,3 +315,35 @@ mod imp {
 }
 
 pub use imp::WmiClevoTransport;
+
+#[cfg(test)]
+mod tests {
+    use super::encode_wmi_telemetry_package_12;
+    use crate::constants;
+    use crate::telemetry::parse_package_12;
+
+    #[test]
+    fn wmi_telemetry_encodes_package_12_round_trip() {
+        let mut buf = [0u8; constants::BUFFER_SIZE_256];
+        let f1 = 128u32 | (67u32 << 16);
+        let f2 = 64u32 | (58u32 << 16);
+        let rpms = 600u32 | (750u32 << 16);
+
+        let status = encode_wmi_telemetry_package_12(&mut buf, f1, f2, rpms);
+        assert_ne!(status, 0);
+
+        let parsed = parse_package_12(&buf).expect("parse encoded Package 12");
+        assert_eq!(parsed.cpu_temp_c, 67);
+        assert_eq!(parsed.gpu_temp_c, 58);
+        assert!(parsed.is_gpu_active);
+        assert_eq!(parsed.fan1_duty_raw, 128);
+        assert_eq!(parsed.fan2_duty_raw, 64);
+        assert_eq!(parsed.fan1_raw_tach, 600);
+        assert_eq!(parsed.fan2_raw_tach, 750);
+        assert!(parsed.fan1_rpm > 3000);
+        assert!(parsed.fan2_rpm > 2000);
+
+        let mut short_buf = [0u8; 8];
+        assert_eq!(encode_wmi_telemetry_package_12(&mut short_buf, f1, f2, rpms), 0);
+    }
+}
