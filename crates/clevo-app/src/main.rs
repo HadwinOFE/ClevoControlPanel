@@ -567,15 +567,100 @@ fn keyboard_idle_ms() -> u32 {
     0
 }
 
+fn is_builtin_acpi_keyboard_path(device_name: &str) -> bool {
+    device_name.to_ascii_uppercase().starts_with(r"\\?\ACPI#")
+}
+
+fn should_wake_kb_backlight_for_device(
+    device_name: Option<&str>,
+    has_builtin_acpi_kb: bool,
+) -> bool {
+    let Some(name) = device_name else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    if has_builtin_acpi_kb {
+        is_builtin_acpi_keyboard_path(name)
+    } else {
+        let upper = name.to_ascii_uppercase();
+        !upper.contains("RDP_KBD") && !upper.contains("MICROSOFT KEYBOARD RID")
+    }
+}
+
 #[cfg(windows)]
 fn spawn_keyboard_idle_hook() {
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, HRAWINPUT, RAWINPUTDEVICE,
+        RAWINPUTDEVICELIST, RAWINPUTHEADER, RID_HEADER, RIDEV_INPUTSINK, RIDI_DEVICENAME,
+        RIM_TYPEKEYBOARD, RegisterRawInputDevices,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
         RegisterClassExW, TranslateMessage, WM_INPUT, WNDCLASSEXW,
     };
+
+    const MAX_DEVICE_CACHE_ENTRIES: usize = 64;
+
+    thread_local! {
+        static HAS_BUILTIN_ACPI_KB: Cell<bool> = const { Cell::new(false) };
+        static DEVICE_WAKE_CACHE: RefCell<HashMap<usize, bool>> = RefCell::new(HashMap::new());
+    }
+
+    fn query_raw_input_device_name(hdevice: HANDLE) -> Option<String> {
+        let mut len: u32 = 0;
+        // SAFETY: Querying required UTF-16 character length with null buffer.
+        let rc = unsafe {
+            GetRawInputDeviceInfoW(hdevice, RIDI_DEVICENAME, std::ptr::null_mut(), &mut len)
+        };
+        if rc == u32::MAX || len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        // SAFETY: `buf` has `len` writable UTF-16 elements.
+        let rc2 = unsafe {
+            GetRawInputDeviceInfoW(hdevice, RIDI_DEVICENAME, buf.as_mut_ptr().cast(), &mut len)
+        };
+        if rc2 == u32::MAX {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf);
+        let trimmed = s.trim_end_matches('\0');
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn detect_has_builtin_acpi_keyboard() -> bool {
+        let item_size = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
+        let mut count: u32 = 0;
+        // SAFETY: Querying device count with null buffer.
+        if unsafe { GetRawInputDeviceList(std::ptr::null_mut(), &mut count, item_size) } == u32::MAX
+            || count == 0
+        {
+            return false;
+        }
+        let mut list = vec![RAWINPUTDEVICELIST::default(); count as usize];
+        // SAFETY: `list` holds `count` writable RAWINPUTDEVICELIST elements.
+        let got = unsafe { GetRawInputDeviceList(list.as_mut_ptr(), &mut count, item_size) };
+        if got == u32::MAX {
+            return false;
+        }
+        list.truncate(got as usize);
+        list.into_iter().any(|dev| {
+            dev.dwType == RIM_TYPEKEYBOARD
+                && !dev.hDevice.is_null()
+                && query_raw_input_device_name(dev.hDevice)
+                    .is_some_and(|name| is_builtin_acpi_keyboard_path(&name))
+        })
+    }
 
     unsafe extern "system" fn raw_input_wnd_proc(
         hwnd: HWND,
@@ -584,7 +669,38 @@ fn spawn_keyboard_idle_hook() {
         lparam: LPARAM,
     ) -> LRESULT {
         if msg == WM_INPUT {
-            touch_keyboard_activity();
+            let mut header = RAWINPUTHEADER::default();
+            let mut size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+            // SAFETY: Reading only RAWINPUTHEADER for the current WM_INPUT handle.
+            let got = unsafe {
+                GetRawInputData(
+                    lparam as HRAWINPUT,
+                    RID_HEADER,
+                    (&raw mut header).cast(),
+                    &raw mut size,
+                    std::mem::size_of::<RAWINPUTHEADER>() as u32,
+                )
+            };
+            if got != u32::MAX && header.dwType == RIM_TYPEKEYBOARD && !header.hDevice.is_null() {
+                let key = header.hDevice as usize;
+                let has_acpi = HAS_BUILTIN_ACPI_KB.with(Cell::get);
+                let should_wake = DEVICE_WAKE_CACHE.with(|cache| {
+                    if let Some(&cached) = cache.borrow().get(&key) {
+                        return cached;
+                    }
+                    let name = query_raw_input_device_name(header.hDevice);
+                    let allowed = should_wake_kb_backlight_for_device(name.as_deref(), has_acpi);
+                    let mut map = cache.borrow_mut();
+                    if map.len() >= MAX_DEVICE_CACHE_ENTRIES {
+                        map.clear();
+                    }
+                    map.insert(key, allowed);
+                    allowed
+                });
+                if should_wake {
+                    touch_keyboard_activity();
+                }
+            }
             return 0;
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -592,6 +708,7 @@ fn spawn_keyboard_idle_hook() {
 
     touch_keyboard_activity();
     std::thread::spawn(|| unsafe {
+        HAS_BUILTIN_ACPI_KB.with(|flag| flag.set(detect_has_builtin_acpi_keyboard()));
         let hinstance = GetModuleHandleW(std::ptr::null());
         let class_name: Vec<u16> = "ClevoKbRawInput\0".encode_utf16().collect();
         let wc = WNDCLASSEXW {
@@ -1254,5 +1371,47 @@ mod tests {
         sched.note_resume(t0 + Duration::from_secs(8));
         assert!(!sched.poll_due(t0 + Duration::from_millis(9900)));
         assert!(sched.poll_due(t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn builtin_keyboard_filter_ignores_external_hid_when_acpi_keyboard_present() {
+        // When a built-in ACPI PS/2 keyboard exists, only ACPI keyboard paths wake the backlight.
+        assert!(should_wake_kb_backlight_for_device(
+            Some(r"\\?\ACPI#MSFT0001#4&2574f154&0#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"),
+            true
+        ));
+        assert!(should_wake_kb_backlight_for_device(
+            Some(r"\\?\acpi#pnp0303#4&12345&0#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"),
+            true
+        ));
+        assert!(!should_wake_kb_backlight_for_device(
+            Some(r"\\?\HID#VID_41E4&PID_2203&MI_00#9&56fe6b4&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"),
+            true
+        ));
+        assert!(!should_wake_kb_backlight_for_device(
+            Some(r"\\?\HID#pendriver&Col05#1&2d595ca7&0&0004#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"),
+            true
+        ));
+        assert!(!should_wake_kb_backlight_for_device(
+            Some(r"\\?\Microsoft Keyboard RID\0"),
+            true
+        ));
+        assert!(!should_wake_kb_backlight_for_device(None, true));
+        assert!(!should_wake_kb_backlight_for_device(Some(""), true));
+
+        // Fallback when no ACPI keyboard exists: allow physical HID keyboards but reject virtual/RDP ones.
+        assert!(should_wake_kb_backlight_for_device(
+            Some(r"\\?\HID#VID_048D&PID_C100&MI_00#7&1234&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"),
+            false
+        ));
+        assert!(!should_wake_kb_backlight_for_device(
+            Some(r"\\?\Microsoft Keyboard RID\0"),
+            false
+        ));
+        assert!(!should_wake_kb_backlight_for_device(
+            Some(r"\\?\ROOT#RDP_KBD#0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"),
+            false
+        ));
+        assert!(!should_wake_kb_backlight_for_device(None, false));
     }
 }
